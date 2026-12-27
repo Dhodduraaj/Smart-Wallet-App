@@ -14,6 +14,14 @@ export { getLocalDateString };
 
 const STORAGE_KEY = 'smart_wallet_data';
 
+// Exact 2-decimal HALF_UP monetary rounding (sign-aware, matches Java BigDecimal RoundingMode.HALF_UP)
+export function roundMoney(val) {
+  const num = parseFloat(val);
+  if (!Number.isFinite(num)) return 0;
+  const sign = num < 0 ? -1 : 1;
+  return sign * Math.round((Math.abs(num) + Number.EPSILON) * 100) / 100;
+}
+
 // Helper to generate UUID v4
 export function generateUUID() {
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
@@ -253,6 +261,8 @@ export async function saveLocalAccount(accountData, isSynced = false) {
   }
 
   // Enforcement: default cash account cannot be renamed
+  let isManualBalanceAdjustment = false;
+  let adjustmentMeta = null;
   if (index !== -1) {
     const existing = accounts[index];
     if (existing.accountType === 'SYSTEM' || existing.locked === true) {
@@ -260,12 +270,24 @@ export async function saveLocalAccount(accountData, isSynced = false) {
       accountData.accountType = 'SYSTEM';
       accountData.locked = true;
     }
+    const prevBal = roundMoney(existing.currentBalance);
+    const nextBal = roundMoney(accountData.currentBalance);
+    if (accountData.currentBalance !== undefined && prevBal !== nextBal) {
+      isManualBalanceAdjustment = true;
+      adjustmentMeta = {
+        manualBalanceAdjustment: true,
+        previousBalance: prevBal,
+        adjustmentAmount: roundMoney(nextBal - prevBal),
+        adjustedAt: new Date().toISOString(),
+      };
+    }
   }
 
   const updatedData = {
     ...accountData,
     id,
-    currentBalance: parseFloat(accountData.currentBalance || 0)
+    currentBalance: roundMoney(accountData.currentBalance),
+    ...(adjustmentMeta || {})
   };
 
   if (index !== -1) {
@@ -334,7 +356,7 @@ export async function adjustLocalAccountBalance(accountId, amountChange, isSynce
   const accounts = store.data.accounts || [];
   const targetAcc = resolveAccount(accounts, accountId);
   if (targetAcc) {
-    const updatedBalance = parseFloat(targetAcc.currentBalance || 0) + amountChange;
+    const updatedBalance = roundMoney(parseFloat(targetAcc.currentBalance || 0) + amountChange);
     targetAcc.currentBalance = updatedBalance;
     store.data.accounts = accounts;
     saveStoredData(store);
@@ -550,17 +572,8 @@ export async function saveLocalExpense(expenseData, isSynced = false) {
         operationType: isNew ? 'CREATE' : 'UPDATE',
         entityId: id,
         payload: updatedData,
+        ...(!isNew ? { previousAmount: roundMoney(oldAmount), previousAccountId: oldAccountId } : {})
       });
-
-      const updatedAcc = accounts.find(a => String(a.id).trim().toLowerCase() === String(resolvedAccountId).trim().toLowerCase());
-      if (updatedAcc) {
-        enqueueOperation({
-          entityType: 'ACCOUNT',
-          operationType: 'UPDATE',
-          entityId: updatedAcc.id,
-          payload: updatedAcc,
-        });
-      }
     } catch (e) {
       console.warn('[db] enqueueOperation error:', e);
     }
@@ -593,6 +606,13 @@ export async function deleteLocalExpense(id, isSynced = false) {
       });
     }
 
+    // Refund local account balance directly (do NOT enqueue a competing ACCOUNT UPDATE)
+    const expAmt = roundMoney(exp.amount);
+    const refundAcc = resolveAccount(store.data.accounts || [], exp.accountId);
+    if (refundAcc) {
+      refundAcc.currentBalance = roundMoney(parseFloat(refundAcc.currentBalance || 0) + expAmt);
+    }
+
     saveStoredData(store);
 
     if (!isSynced) {
@@ -601,14 +621,13 @@ export async function deleteLocalExpense(id, isSynced = false) {
           entityType: 'EXPENSE',
           operationType: 'DELETE',
           entityId: id,
+          previousAmount: expAmt,
+          previousAccountId: exp.accountId,
         });
       } catch (e) {
         console.warn('[db] enqueueOperation error:', e);
       }
     }
-
-    // Refund account balance
-    await adjustLocalAccountBalance(exp.accountId, parseFloat(exp.amount || 0));
 
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('financial-data-changed'));
@@ -764,17 +783,8 @@ export async function saveLocalIncome(incomeData, isSynced = false) {
         operationType: isNew ? 'CREATE' : 'UPDATE',
         entityId: id,
         payload: updatedData,
+        ...(!isNew ? { previousAmount: roundMoney(oldAmount), previousAccountId: oldAccountId } : {})
       });
-
-      const updatedAcc = accounts.find(a => String(a.id).trim().toLowerCase() === String(resolvedAccountId).trim().toLowerCase());
-      if (updatedAcc) {
-        enqueueOperation({
-          entityType: 'ACCOUNT',
-          operationType: 'UPDATE',
-          entityId: updatedAcc.id,
-          payload: updatedAcc,
-        });
-      }
     } catch (e) {
       console.warn('[db] enqueueOperation error:', e);
     }
@@ -807,6 +817,13 @@ export async function deleteLocalIncome(id, isSynced = false) {
       });
     }
 
+    // Deduct refunded amount locally (do NOT enqueue a competing ACCOUNT UPDATE)
+    const incAmt = roundMoney(inc.amount);
+    const refundAcc = resolveAccount(store.data.accounts || [], inc.accountId);
+    if (refundAcc) {
+      refundAcc.currentBalance = roundMoney(parseFloat(refundAcc.currentBalance || 0) - incAmt);
+    }
+
     saveStoredData(store);
 
     if (!isSynced) {
@@ -815,14 +832,13 @@ export async function deleteLocalIncome(id, isSynced = false) {
           entityType: 'INCOME',
           operationType: 'DELETE',
           entityId: id,
+          previousAmount: incAmt,
+          previousAccountId: inc.accountId,
         });
       } catch (e) {
         console.warn('[db] enqueueOperation error:', e);
       }
     }
-
-    // Deduct refunded amount
-    await adjustLocalAccountBalance(inc.accountId, -parseFloat(inc.amount || 0));
 
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('financial-data-changed'));
@@ -978,6 +994,14 @@ export async function saveLocalTransfer(transferData, isSynced = false) {
 
   transfers.push(updatedTransfer);
   store.data.transfers = transfers;
+
+  // Update local account balances directly (do NOT enqueue competing ACCOUNT UPDATE ops)
+  const localFrom = resolveAccount(store.data.accounts || [], fromId);
+  const localTo = resolveAccount(store.data.accounts || [], toId);
+  const transferAmt = roundMoney(amount);
+  if (localFrom) localFrom.currentBalance = roundMoney(parseFloat(localFrom.currentBalance || 0) - transferAmt);
+  if (localTo) localTo.currentBalance = roundMoney(parseFloat(localTo.currentBalance || 0) + transferAmt);
+
   saveStoredData(store);
 
   if (!isSynced) {
@@ -992,10 +1016,6 @@ export async function saveLocalTransfer(transferData, isSynced = false) {
       console.warn('[db] enqueueOperation error:', e);
     }
   }
-
-  // Adjust account balances directly (without creating expenses/incomes)
-  await adjustLocalAccountBalance(fromId, -amount);
-  await adjustLocalAccountBalance(toId, amount);
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('financial-data-changed'));
@@ -1771,31 +1791,71 @@ export function mergeCloudDataIntoLocal(cloudPayload) {
       deduplicatedCloudAccounts.push(cashCloud[0]);
     }
 
+    // Pre-index cloud record IDs so we never double-apply pending CREATE ops already reflected in cloud balance
+    const cloudExpIdSet = new Set(
+      (Array.isArray(cloudPayload.expenses) ? cloudPayload.expenses : [])
+        .filter(e => e && e.id).map(e => String(e.id).trim().toLowerCase())
+    );
+    const cloudIncIdSet = new Set(
+      (Array.isArray(cloudPayload.incomes) ? cloudPayload.incomes : [])
+        .filter(i => i && i.id).map(i => String(i.id).trim().toLowerCase())
+    );
+    const cloudTrIdSet = new Set(
+      (Array.isArray(cloudPayload.transfers) ? cloudPayload.transfers : [])
+        .filter(t => t && t.id).map(t => String(t.id).trim().toLowerCase())
+    );
+
     for (const cloudAcc of deduplicatedCloudAccounts) {
       const cloudAccId = String(cloudAcc.id).trim().toLowerCase();
       let balance = parseFloat(cloudAcc.currentBalance || 0);
 
-      // Adjust for this device's own pending offline operations that have not yet reached the cloud
+      // Adjust for this device's own pending offline operations using EXACT deltas (CREATE / UPDATE / DELETE)
       pendingOps.forEach(op => {
-        if (op.entityType === 'EXPENSE' && op.payload) {
-          const expAccId = String(op.payload.accountId).trim().toLowerCase();
-          if (expAccId === cloudAccId || (op.payload.accountName && cloudAcc.accountName && op.payload.accountName.toLowerCase() === cloudAcc.accountName.toLowerCase())) {
-            balance -= parseFloat(op.payload.amount || 0);
+        const opType = String(op.operationType || 'CREATE').toUpperCase();
+        const opEntityId = String(op.entityId || '').trim().toLowerCase();
+        const opAccId = op.payload && op.payload.accountId ? String(op.payload.accountId).trim().toLowerCase() : '';
+        const prevAccId = op.previousAccountId ? String(op.previousAccountId).trim().toLowerCase() : '';
+
+        if (op.entityType === 'EXPENSE') {
+          const newAmt = roundMoney(op.payload?.amount);
+          const prevAmt = roundMoney(op.previousAmount);
+          if (opType === 'CREATE' && opAccId === cloudAccId && !cloudExpIdSet.has(opEntityId)) {
+            balance = roundMoney(balance - newAmt);
+          } else if (opType === 'UPDATE') {
+            if (prevAccId && prevAccId === cloudAccId && opAccId === cloudAccId) {
+              balance = roundMoney(balance - (newAmt - prevAmt));
+            } else {
+              if (prevAccId && prevAccId === cloudAccId) balance = roundMoney(balance + prevAmt);
+              if (opAccId && opAccId === cloudAccId) balance = roundMoney(balance - newAmt);
+            }
+          } else if (opType === 'DELETE') {
+            const delAccId = prevAccId || opAccId;
+            const delAmt = prevAmt || newAmt;
+            if (delAccId === cloudAccId && cloudExpIdSet.has(opEntityId)) balance = roundMoney(balance + delAmt);
           }
-        } else if (op.entityType === 'INCOME' && op.payload) {
-          const incAccId = String(op.payload.accountId).trim().toLowerCase();
-          if (incAccId === cloudAccId || (op.payload.accountName && cloudAcc.accountName && op.payload.accountName.toLowerCase() === cloudAcc.accountName.toLowerCase())) {
-            balance += parseFloat(op.payload.amount || 0);
+        } else if (op.entityType === 'INCOME') {
+          const newAmt = roundMoney(op.payload?.amount);
+          const prevAmt = roundMoney(op.previousAmount);
+          if (opType === 'CREATE' && opAccId === cloudAccId && !cloudIncIdSet.has(opEntityId)) {
+            balance = roundMoney(balance + newAmt);
+          } else if (opType === 'UPDATE') {
+            if (prevAccId && prevAccId === cloudAccId && opAccId === cloudAccId) {
+              balance = roundMoney(balance + (newAmt - prevAmt));
+            } else {
+              if (prevAccId && prevAccId === cloudAccId) balance = roundMoney(balance - prevAmt);
+              if (opAccId && opAccId === cloudAccId) balance = roundMoney(balance + newAmt);
+            }
+          } else if (opType === 'DELETE') {
+            const delAccId = prevAccId || opAccId;
+            const delAmt = prevAmt || newAmt;
+            if (delAccId === cloudAccId && cloudIncIdSet.has(opEntityId)) balance = roundMoney(balance - delAmt);
           }
-        } else if (op.entityType === 'TRANSFER' && op.payload) {
-          const fromId = String(op.payload.fromAccountId).trim().toLowerCase();
-          const toId = String(op.payload.toAccountId).trim().toLowerCase();
-          if (fromId === cloudAccId) {
-            balance -= parseFloat(op.payload.amount || 0);
-          }
-          if (toId === cloudAccId) {
-            balance += parseFloat(op.payload.amount || 0);
-          }
+        } else if (op.entityType === 'TRANSFER' && op.payload && opType === 'CREATE' && !cloudTrIdSet.has(opEntityId)) {
+          const fromId = String(op.payload.fromAccountId || '').trim().toLowerCase();
+          const toId = String(op.payload.toAccountId || '').trim().toLowerCase();
+          const amt = roundMoney(op.payload.amount);
+          if (fromId === cloudAccId) balance = roundMoney(balance - amt);
+          if (toId === cloudAccId) balance = roundMoney(balance + amt);
         }
       });
 
@@ -1811,18 +1871,26 @@ export function mergeCloudDataIntoLocal(cloudPayload) {
 
       if (existingIdx !== -1) {
         if (!pendingAccountIds.has(String(localAccounts[existingIdx].id).trim().toLowerCase())) {
-          const oldLocalId = String(localAccounts[existingIdx].id).trim().toLowerCase();
+          const existingAcc = localAccounts[existingIdx];
+          const oldLocalId = String(existingAcc.id).trim().toLowerCase();
+          const nextName = isCash ? 'Cash' : (cloudAcc.accountName || existingAcc.accountName);
+          const nextType = isCash ? 'SYSTEM' : (cloudAcc.accountType || existingAcc.accountType);
+          const accChanged =
+            roundMoney(existingAcc.currentBalance) !== roundMoney(balance) ||
+            existingAcc.accountName !== nextName ||
+            existingAcc.accountType !== nextType ||
+            oldLocalId !== cloudAccId;
+
           localAccounts[existingIdx] = {
-            ...localAccounts[existingIdx],
+            ...existingAcc,
             ...cloudAcc,
-            accountName: isCash ? 'Cash' : (cloudAcc.accountName || localAccounts[existingIdx].accountName),
-            accountType: isCash ? 'SYSTEM' : (cloudAcc.accountType || localAccounts[existingIdx].accountType),
-            locked: isCash ? true : localAccounts[existingIdx].locked,
+            accountName: nextName,
+            accountType: nextType,
+            locked: isCash ? true : existingAcc.locked,
             currentBalance: balance,
             deleted: false
           };
 
-          // If Cash account ID updated from server canonical ID, remap local transactions to prevent orphan
           if (isCash && oldLocalId !== cloudAccId) {
             (store.data.expenses || []).forEach(e => {
               if (e && String(e.accountId).trim().toLowerCase() === oldLocalId) {
@@ -1837,7 +1905,7 @@ export function mergeCloudDataIntoLocal(cloudPayload) {
               }
             });
           }
-          updatedCount++;
+          if (accChanged) updatedCount++;
         }
       } else {
         localAccounts.push({
@@ -1888,11 +1956,16 @@ export function mergeCloudDataIntoLocal(cloudPayload) {
       const localIdx = localExpenses.findIndex(e => String(e.id).trim().toLowerCase() === cloudId);
       if (localIdx !== -1) {
         if (!pendingExpenseIds.has(cloudId)) {
-          localExpenses[localIdx] = {
-            ...localExpenses[localIdx],
-            ...cloudExp
-          };
-          updatedCount++;
+          const cur = localExpenses[localIdx];
+          const changed =
+            roundMoney(cur.amount) !== roundMoney(cloudExp.amount) ||
+            (cur.description || '') !== (cloudExp.description || '') ||
+            (cur.category || '') !== (cloudExp.category || '') ||
+            String(cur.accountId || '').toLowerCase() !== String(cloudExp.accountId || '').toLowerCase() ||
+            (cur.expenseDate || '') !== (cloudExp.expenseDate || '') ||
+            (cur.notes || '') !== (cloudExp.notes || '');
+          localExpenses[localIdx] = { ...cur, ...cloudExp };
+          if (changed) updatedCount++;
         }
       } else {
         localExpenses.push(cloudExp);
@@ -1900,23 +1973,14 @@ export function mergeCloudDataIntoLocal(cloudPayload) {
       }
     }
 
-    // Handle deletions: if local expense is tombstoned or deleted in cloud, propagate deletion
+    // ONLY remove local expenses that are explicitly tombstoned (never drop because missing from partial cloud response!)
     const retainedExpenses = [];
     for (const localExp of localExpenses) {
       const localId = String(localExp.id).trim().toLowerCase();
       if (allDeletedIds.has(localId)) {
         deletedCount++;
-      } else if (cloudExpMap.has(localId)) {
-        retainedExpenses.push(localExp);
-      } else if (pendingExpenseIds.has(localId)) {
-        // Keep unsynced local transaction!
-        retainedExpenses.push(localExp);
-      } else if (!wasPreviouslySynced) {
-        // First sync on device, keep existing
-        retainedExpenses.push(localExp);
       } else {
-        // Deleted in cloud
-        deletedCount++;
+        retainedExpenses.push(localExp);
       }
     }
     store.data.expenses = retainedExpenses;
@@ -1955,11 +2019,15 @@ export function mergeCloudDataIntoLocal(cloudPayload) {
       const localIdx = localIncomes.findIndex(i => String(i.id).trim().toLowerCase() === cloudId);
       if (localIdx !== -1) {
         if (!pendingIncomeIds.has(cloudId)) {
-          localIncomes[localIdx] = {
-            ...localIncomes[localIdx],
-            ...cloudInc
-          };
-          updatedCount++;
+          const cur = localIncomes[localIdx];
+          const changed =
+            roundMoney(cur.amount) !== roundMoney(cloudInc.amount) ||
+            (cur.description || '') !== (cloudInc.description || '') ||
+            String(cur.accountId || '').toLowerCase() !== String(cloudInc.accountId || '').toLowerCase() ||
+            (cur.incomeDate || '') !== (cloudInc.incomeDate || '') ||
+            (cur.notes || '') !== (cloudInc.notes || '');
+          localIncomes[localIdx] = { ...cur, ...cloudInc };
+          if (changed) updatedCount++;
         }
       } else {
         localIncomes.push(cloudInc);
@@ -1967,19 +2035,14 @@ export function mergeCloudDataIntoLocal(cloudPayload) {
       }
     }
 
+    // ONLY remove local incomes that are explicitly tombstoned
     const retainedIncomes = [];
     for (const localInc of localIncomes) {
       const localId = String(localInc.id).trim().toLowerCase();
       if (allDeletedIds.has(localId)) {
         deletedCount++;
-      } else if (cloudIncMap.has(localId)) {
-        retainedIncomes.push(localInc);
-      } else if (pendingIncomeIds.has(localId)) {
-        retainedIncomes.push(localInc);
-      } else if (!wasPreviouslySynced) {
-        retainedIncomes.push(localInc);
       } else {
-        deletedCount++;
+        retainedIncomes.push(localInc);
       }
     }
     store.data.incomes = retainedIncomes;
@@ -2060,14 +2123,8 @@ export function mergeCloudDataIntoLocal(cloudPayload) {
       const localId = String(localP.id).trim().toLowerCase();
       if (allDeletedIds.has(localId)) {
         deletedCount++;
-      } else if (cloudPMap.has(localId)) {
-        retainedPeople.push(localP);
-      } else if (pendingPersonIds.has(localId)) {
-        retainedPeople.push(localP);
-      } else if (!wasPreviouslySynced) {
-        retainedPeople.push(localP);
       } else {
-        deletedCount++;
+        retainedPeople.push(localP);
       }
     }
     store.data.people = retainedPeople;
@@ -2108,14 +2165,8 @@ export function mergeCloudDataIntoLocal(cloudPayload) {
       const personId = String(localL.personId || '').trim().toLowerCase();
       if (allDeletedIds.has(localId) || allDeletedIds.has(personId)) {
         deletedCount++;
-      } else if (cloudLMap.has(localId)) {
-        retainedLedger.push(localL);
-      } else if (pendingLedgerIds.has(localId)) {
-        retainedLedger.push(localL);
-      } else if (!wasPreviouslySynced) {
-        retainedLedger.push(localL);
       } else {
-        deletedCount++;
+        retainedLedger.push(localL);
       }
     }
     store.data.peopleLedger = retainedLedger;
@@ -2131,10 +2182,6 @@ export function mergeCloudDataIntoLocal(cloudPayload) {
 
   store.lastSync = new Date().toISOString();
   saveStoredData(store);
-
-  try {
-    Preferences.set({ key: 'smart_wallet_data', value: JSON.stringify(store) }).catch(() => { });
-  } catch { }
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('financial-data-changed'));

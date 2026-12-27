@@ -77,9 +77,19 @@ export default function SyncStatusIndicator({ compact = false, isSyncing = false
         clickable: false,
       };
     }
-    if (syncInfo.status === 'FAILED') {
+    if (syncInfo.reviewCount > 0 || syncInfo.status === 'NEEDS_REVIEW') {
       return {
-        label: syncInfo.pendingCount > 0 ? `Failed (${syncInfo.pendingCount})` : 'Sync Failed',
+        label: `Review (${syncInfo.reviewCount})`,
+        color: 'warning',
+        icon: <SyncProblemOutlined sx={{ fontSize: 16 }} />,
+        tooltip: `${syncInfo.reviewCount} legacy interrupted operation(s) quarantined to prevent double-application.`,
+        clickable: true,
+      };
+    }
+    if (syncInfo.status === 'FAILED' || syncInfo.failedCount > 0) {
+      const fCount = syncInfo.failedCount || syncInfo.pendingCount || 0;
+      return {
+        label: fCount > 0 ? `Failed (${fCount})` : 'Sync Failed',
         color: 'error',
         icon: <SyncProblemOutlined sx={{ fontSize: 16 }} />,
         tooltip: `Sync error: ${syncInfo.lastSyncError || 'Network issue'}. Click to retry.`,

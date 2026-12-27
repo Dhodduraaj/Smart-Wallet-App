@@ -21,6 +21,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.Date;
@@ -53,6 +54,8 @@ public class AccountRecoveryService {
     private boolean hasIncomesTable = false;
     private boolean hasRemindersTable = false;
     private boolean hasTombstonesTable = false;
+    private boolean hasProcessedOpsTable = false;
+    private boolean hasTransfersTable = false;
 
     @PostConstruct
     public void init() {
@@ -67,32 +70,22 @@ public class AccountRecoveryService {
                     hasIncomesTable = checkTable(meta, "incomes");
                     hasRemindersTable = checkTable(meta, "upcoming_payments");
                     hasTombstonesTable = checkTable(meta, "sync_tombstones");
+                    hasProcessedOpsTable = checkTable(meta, "processed_sync_operations");
+                    hasTransfersTable = checkTable(meta, "transfers");
 
-                    if (isPostgres && !hasTombstonesTable) {
+                    log.info("AccountRecoveryService initialized: isPostgres={}, hasAccounts={}, hasExpenses={}, hasIncomes={}, hasTombstones={}, hasProcessedOps={}, hasTransfers={}",
+                            isPostgres, hasAccountsTable, hasExpensesTable, hasIncomesTable, hasTombstonesTable, hasProcessedOpsTable, hasTransfersTable);
+
+                    if (isPostgres && hasAccountsTable) {
                         try {
                             jdbcTemplate.execute(
-                                "CREATE TABLE IF NOT EXISTS sync_tombstones (" +
-                                "id VARCHAR(64) NOT NULL, " +
-                                "entity_type VARCHAR(32) NOT NULL, " +
-                                "user_id UUID NOT NULL, " +
-                                "deleted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, " +
-                                "PRIMARY KEY (id, user_id))"
+                                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_user_default_cash " +
+                                    "ON accounts (user_id) " +
+                                    "WHERE account_type = 'SYSTEM' OR LOWER(account_name) = 'cash'"
                             );
-                            jdbcTemplate.execute(
-                                "CREATE INDEX IF NOT EXISTS idx_sync_tombstones_user ON sync_tombstones(user_id, deleted_at DESC)"
-                            );
-                            hasTombstonesTable = true;
-                            log.info("Created sync_tombstones table and index in PostgreSQL.");
                         } catch (Exception e) {
-                            log.warn("Could not create sync_tombstones table: {}", e.getMessage());
+                            log.warn("Could not verify unique index uq_user_default_cash: {}", e.getMessage());
                         }
-                    }
-
-                    log.info("AccountRecoveryService initialized: isPostgres={}, hasAccounts={}, hasExpenses={}, hasIncomes={}, hasTombstones={}",
-                            isPostgres, hasAccountsTable, hasExpensesTable, hasIncomesTable, hasTombstonesTable);
-
-                    if (hasAccountsTable) {
-                        reconcileAndConstrainAccounts();
                     }
                 }
             }
@@ -297,10 +290,104 @@ public class AccountRecoveryService {
         return ResponseEntity.ok(auth);
     }
 
+    private enum IdempotencyStatus { NEW, ALREADY_APPLIED, CONFLICT }
+
+    private IdempotencyStatus checkProcessedOperation(String opId, UUID userId, String entityType, String entityId, String opType) {
+        if (!hasProcessedOpsTable || opId == null || opId.isBlank()) {
+            return IdempotencyStatus.NEW;
+        }
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT user_id, entity_type, entity_id, operation_type FROM processed_sync_operations WHERE operation_id = ?",
+                opId.trim()
+        );
+        if (rows.isEmpty()) {
+            return IdempotencyStatus.NEW;
+        }
+        Map<String, Object> existing = rows.get(0);
+        String exUser = String.valueOf(existing.get("user_id"));
+        String exType = String.valueOf(existing.get("entity_type"));
+        String exEntity = String.valueOf(existing.get("entity_id"));
+        String exOp = String.valueOf(existing.get("operation_type"));
+
+        if (exUser.equalsIgnoreCase(userId.toString())
+                && exType.equalsIgnoreCase(entityType)
+                && exEntity.equalsIgnoreCase(entityId)
+                && exOp.equalsIgnoreCase(opType)) {
+            return IdempotencyStatus.ALREADY_APPLIED;
+        }
+        log.warn("Conflicting operation_id reuse detected: opId={} user={} entity={}/{} op={}",
+                opId, userId, entityType, entityId, opType);
+        return IdempotencyStatus.CONFLICT;
+    }
+
+    private void recordProcessedOperation(String opId, UUID userId, String entityType, String entityId, String opType, String resultStatus) {
+        if (!hasProcessedOpsTable || opId == null || opId.isBlank()) return;
+        if (isPostgres) {
+            jdbcTemplate.update(
+                    "INSERT INTO processed_sync_operations (operation_id, user_id, entity_type, entity_id, operation_type, result_status, created_at) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (operation_id) DO NOTHING",
+                    opId.trim(), userId, entityType.toUpperCase(), entityId.trim().toLowerCase(), opType.toUpperCase(), resultStatus, Timestamp.from(Instant.now())
+            );
+        } else {
+            Integer exists = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM processed_sync_operations WHERE operation_id = ?",
+                    Integer.class, opId.trim()
+            );
+            if (exists == null || exists == 0) {
+                jdbcTemplate.update(
+                        "INSERT INTO processed_sync_operations (operation_id, user_id, entity_type, entity_id, operation_type, result_status, created_at) " +
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        opId.trim(), userId, entityType.toUpperCase(), entityId.trim().toLowerCase(), opType.toUpperCase(), resultStatus, Timestamp.from(Instant.now())
+                );
+            }
+        }
+    }
+
+    private boolean accountBelongsToUser(UUID accountId, UUID userId) {
+        if (!hasAccountsTable || accountId == null || userId == null) return false;
+        Integer count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM accounts WHERE id = ? AND user_id = ?",
+                Integer.class, accountId, userId
+        );
+        return count != null && count > 0;
+    }
+
+    private BigDecimal getMoney(Object val, BigDecimal defaultValue) {
+        return getBigDecimal(val, defaultValue).setScale(2, RoundingMode.HALF_UP);
+    }
+
     /**
-     * Process Batch Operations from the Persistent Sync Queue
-     * Atomically upserts/deletes records in relational tables, maintains transactional
-     * balance consistency on accounts, and updates backup snapshot.
+     * Refresh schema metadata flags (used by integration tests after migrations run).
+     */
+    public void refreshTableMetadata() {
+        try {
+            if (jdbcTemplate.getDataSource() != null) {
+                try (Connection conn = jdbcTemplate.getDataSource().getConnection()) {
+                    DatabaseMetaData meta = conn.getMetaData();
+                    String prod = meta.getDatabaseProductName();
+                    isPostgres = prod != null && prod.toLowerCase().contains("postgres");
+                    hasAccountsTable = checkTable(meta, "accounts");
+                    hasExpensesTable = checkTable(meta, "expenses");
+                    hasIncomesTable = checkTable(meta, "incomes");
+                    hasRemindersTable = checkTable(meta, "upcoming_payments");
+                    hasTombstonesTable = checkTable(meta, "sync_tombstones");
+                    hasProcessedOpsTable = checkTable(meta, "processed_sync_operations");
+                    hasTransfersTable = checkTable(meta, "transfers");
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Could not refresh table metadata: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * Process Batch Operations from the Persistent Sync Queue.
+     * Single authoritative financial write pathway with:
+     * - Persistent operation_id idempotency (processed_sync_operations)
+     * - Strict authenticated user ownership checks
+     * - Exact BigDecimal(2) monetary math
+     * - Atomic transfer persistence (transfers table)
+     * - Protection against automatic snapshot ACCOUNT UPDATE overwrites
      */
     @Transactional
     public ResponseEntity<?> processBatchSync(BatchSyncRequest request) {
@@ -310,119 +397,171 @@ public class AccountRecoveryService {
 
         UUID userId = request.getUserId();
         List<String> processedIds = new ArrayList<>();
+        List<String> rejectedIds = new ArrayList<>();
         UUID defaultCashId = ensureDefaultCashAccount(userId);
 
         for (BatchSyncRequest.SyncOperationDto op : request.getOperations()) {
-            if (op == null || op.getId() == null || op.getEntityType() == null) continue;
+            if (op == null || op.getId() == null || op.getId().isBlank() || op.getEntityType() == null) {
+                continue;
+            }
+
+            String opId = op.getId().trim();
+            String entityType = op.getEntityType().trim().toUpperCase();
+            String opType = op.getOperationType() != null ? op.getOperationType().trim().toUpperCase() : "CREATE";
+            Map<String, Object> payload = op.getPayload() != null ? op.getPayload() : Map.of();
+            UUID entityId = parseUUID(op.getEntityId());
+            if (entityId == null && payload.containsKey("id")) {
+                entityId = parseUUID(payload.get("id"));
+            }
+            if (entityId == null) {
+                log.warn("Rejecting sync op {} with invalid entityId: {}", opId, op.getEntityId());
+                rejectedIds.add(opId);
+                continue;
+            }
 
             try {
-                String entityType = op.getEntityType().toUpperCase();
-                String opType = op.getOperationType() != null ? op.getOperationType().toUpperCase() : "CREATE";
-                Map<String, Object> payload = op.getPayload() != null ? op.getPayload() : Map.of();
-                UUID entityId = parseUUID(op.getEntityId());
-                if (entityId == null && payload.containsKey("id")) {
-                    entityId = parseUUID(payload.get("id"));
+                // Durable server-side idempotency check
+                IdempotencyStatus idem = checkProcessedOperation(opId, userId, entityType, entityId.toString(), opType);
+                if (idem == IdempotencyStatus.ALREADY_APPLIED) {
+                    processedIds.add(opId);
+                    continue;
                 }
-                if (entityId == null) entityId = UUID.randomUUID();
+                if (idem == IdempotencyStatus.CONFLICT) {
+                    rejectedIds.add(opId);
+                    continue;
+                }
+
+                String resultStatus = "APPLIED";
 
                 if ("ACCOUNT".equals(entityType)) {
                     if ("DELETE".equals(opType)) {
-                        if (hasAccountsTable && isPostgres) {
-                            // Default Cash account cannot be deleted
-                            jdbcTemplate.update("DELETE FROM accounts WHERE id = ? AND user_id = ? AND account_type <> 'SYSTEM' AND LOWER(account_name) <> 'cash'", entityId, userId);
+                        if (hasAccountsTable) {
+                            jdbcTemplate.update(
+                                    "DELETE FROM accounts WHERE id = ? AND user_id = ? AND account_type <> 'SYSTEM' AND LOWER(account_name) <> 'cash'",
+                                    entityId, userId
+                            );
                         }
-                    } else {
+                    } else if ("CREATE".equals(opType)) {
                         String accName = getString(payload.get("accountName"), "Cash");
                         String accType = getString(payload.get("accountType"), "CUSTOM");
-                        BigDecimal balance = getBigDecimal(payload.get("currentBalance"), BigDecimal.ZERO);
+                        BigDecimal openingBalance = getMoney(payload.get("currentBalance"), BigDecimal.ZERO);
                         Timestamp createdAt = parseTimestamp(payload.get("createdAt"));
-
                         boolean isCashOrSystem = "SYSTEM".equalsIgnoreCase(accType) || "cash".equalsIgnoreCase(accName);
 
-                        if (hasAccountsTable && isPostgres) {
+                        if (hasAccountsTable) {
                             if (isCashOrSystem) {
-                                // Idempotent: Update canonical Cash account rather than inserting duplicate
-                                UUID canonicalId = ensureDefaultCashAccount(userId);
+                                // Idempotent: never overwrite existing canonical Cash balance on duplicate CREATE
+                                ensureDefaultCashAccount(userId);
+                            } else {
+                                if (isPostgres) {
+                                    jdbcTemplate.update(
+                                            "INSERT INTO accounts (id, account_name, account_type, created_at, current_balance, user_id) " +
+                                            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+                                            entityId, accName, accType, createdAt, openingBalance, userId
+                                    );
+                                } else {
+                                    if (!accountBelongsToUser(entityId, userId)) {
+                                        jdbcTemplate.update(
+                                                "INSERT INTO accounts (id, account_name, account_type, created_at, current_balance, user_id) " +
+                                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                                entityId, accName, accType, createdAt, openingBalance, userId
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else if ("UPDATE".equals(opType)) {
+                        // Only apply balance overwrite if explicitly flagged as a manual balance adjustment!
+                        boolean isManualAdjustment = Boolean.TRUE.equals(payload.get("manualBalanceAdjustment"));
+                        if (hasAccountsTable && accountBelongsToUser(entityId, userId)) {
+                            String accName = getString(payload.get("accountName"), null);
+                            String accType = getString(payload.get("accountType"), null);
+                            if (isManualAdjustment) {
+                                BigDecimal newBalance = getMoney(payload.get("currentBalance"), BigDecimal.ZERO);
                                 jdbcTemplate.update(
                                         "UPDATE accounts SET current_balance = ? WHERE id = ? AND user_id = ?",
-                                        balance, canonicalId, userId
-                                );
-                            } else {
-                                jdbcTemplate.update(
-                                        "INSERT INTO accounts (id, account_name, account_type, created_at, current_balance, user_id) " +
-                                        "VALUES (?, ?, ?, ?, ?, ?) " +
-                                        "ON CONFLICT (id) DO UPDATE SET " +
-                                        "account_name = EXCLUDED.account_name, " +
-                                        "account_type = EXCLUDED.account_type, " +
-                                        "current_balance = EXCLUDED.current_balance",
-                                        entityId, accName, accType, createdAt, balance, userId
+                                        newBalance, entityId, userId
                                 );
                             }
+                            if (accName != null && !"cash".equalsIgnoreCase(accName)) {
+                                jdbcTemplate.update(
+                                        "UPDATE accounts SET account_name = ?, account_type = COALESCE(?, account_type) " +
+                                        "WHERE id = ? AND user_id = ? AND account_type <> 'SYSTEM'",
+                                        accName, accType, entityId, userId
+                                );
+                            }
+                            if (!isManualAdjustment && accName == null) {
+                                resultStatus = "SKIPPED_SNAPSHOT";
+                            }
+                        } else if (hasAccountsTable) {
+                            log.warn("Rejected ACCOUNT UPDATE for unowned/missing account {} by user {}", entityId, userId);
+                            rejectedIds.add(opId);
+                            continue;
                         }
                     }
                 } else if ("EXPENSE".equals(entityType)) {
                     if ("DELETE".equals(opType)) {
                         recordTombstone(entityId.toString(), "EXPENSE", userId);
-                        if (hasExpensesTable && isPostgres) {
+                        if (hasExpensesTable) {
                             List<Map<String, Object>> existing = jdbcTemplate.queryForList(
                                     "SELECT amount, account_id FROM expenses WHERE id = ? AND user_id = ?",
                                     entityId, userId
                             );
                             if (!existing.isEmpty()) {
-                                BigDecimal oldAmount = getBigDecimal(existing.get(0).get("amount"), BigDecimal.ZERO);
+                                BigDecimal oldAmount = getMoney(existing.get(0).get("amount"), BigDecimal.ZERO);
                                 UUID oldAccId = parseUUID(existing.get(0).get("account_id"));
-                                jdbcTemplate.update("DELETE FROM expenses WHERE id = ? AND user_id = ?", entityId, userId);
-                                if (hasAccountsTable && oldAccId != null) {
+                                int deleted = jdbcTemplate.update(
+                                        "DELETE FROM expenses WHERE id = ? AND user_id = ?", entityId, userId
+                                );
+                                if (deleted == 1 && hasAccountsTable && oldAccId != null && accountBelongsToUser(oldAccId, userId)) {
                                     jdbcTemplate.update(
                                             "UPDATE accounts SET current_balance = current_balance + ? WHERE id = ? AND user_id = ?",
                                             oldAmount, oldAccId, userId
                                     );
                                 }
+                            } else {
+                                resultStatus = "ALREADY_DELETED";
                             }
                         }
                     } else {
                         if (isTombstoned(entityId.toString(), userId)) {
-                            log.info("processBatchSync skipping tombstoned expense ID {}", entityId);
-                            processedIds.add(op.getId());
+                            recordProcessedOperation(opId, userId, entityType, entityId.toString(), opType, "SKIPPED_TOMBSTONED");
+                            processedIds.add(opId);
                             continue;
                         }
-                        BigDecimal amount = getBigDecimal(payload.get("amount"), BigDecimal.ZERO);
+                        BigDecimal amount = getMoney(payload.get("amount"), BigDecimal.ZERO);
+                        if (amount.compareTo(BigDecimal.ZERO) < 0) {
+                            rejectedIds.add(opId);
+                            continue;
+                        }
                         String category = getString(payload.get("category"), "Others");
                         String description = getString(payload.get("description"), "Expense");
                         Date expenseDate = parseSqlDate(payload.get("expenseDate"), payload.get("transactionDateTime"), payload.get("createdAt"));
                         String notes = getString(payload.get("notes"), null);
                         String paymentMode = getString(payload.get("paymentMode"), "CASH");
                         UUID accId = parseUUID(payload.get("accountId"));
-                        if (accId == null) accId = defaultCashId;
-
-                        // Ensure target account exists
-                        if (hasAccountsTable && isPostgres) {
-                            List<UUID> matched = jdbcTemplate.query(
-                                    "SELECT id FROM accounts WHERE id = ? AND user_id = ? LIMIT 1",
-                                    (rs, rowNum) -> UUID.fromString(rs.getString("id")),
-                                    accId, userId
-                            );
-                            if (matched.isEmpty()) {
-                                accId = defaultCashId;
-                            }
+                        if (accId == null) {
+                            accId = defaultCashId;
+                        } else if (hasAccountsTable && !accountBelongsToUser(accId, userId)) {
+                            log.warn("Rejected EXPENSE op {} referencing unowned account {} for user {}", opId, accId, userId);
+                            rejectedIds.add(opId);
+                            continue;
                         }
 
                         Timestamp createdAt = parseTimestamp(payload.get("createdAt"));
 
-                        if (hasExpensesTable && isPostgres) {
+                        if (hasExpensesTable) {
                             List<Map<String, Object>> existing = jdbcTemplate.queryForList(
                                     "SELECT amount, account_id FROM expenses WHERE id = ? AND user_id = ?",
                                     entityId, userId
                             );
 
                             if (existing.isEmpty()) {
-                                // Insert new expense
                                 jdbcTemplate.update(
                                         "INSERT INTO expenses (id, amount, category, created_at, description, expense_date, notes, payment_mode, account_id, user_id) " +
                                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                                         entityId, amount, category, createdAt, description, expenseDate, notes, paymentMode, accId, userId
                                 );
-                                // Deduct from account balance atomically
                                 if (hasAccountsTable) {
                                     jdbcTemplate.update(
                                             "UPDATE accounts SET current_balance = current_balance - ? WHERE id = ? AND user_id = ?",
@@ -430,7 +569,7 @@ public class AccountRecoveryService {
                                     );
                                 }
                             } else {
-                                BigDecimal oldAmount = getBigDecimal(existing.get(0).get("amount"), BigDecimal.ZERO);
+                                BigDecimal oldAmount = getMoney(existing.get(0).get("amount"), BigDecimal.ZERO);
                                 UUID oldAccId = parseUUID(existing.get(0).get("account_id"));
 
                                 jdbcTemplate.update(
@@ -449,7 +588,7 @@ public class AccountRecoveryService {
                                             );
                                         }
                                     } else {
-                                        if (oldAccId != null) {
+                                        if (oldAccId != null && accountBelongsToUser(oldAccId, userId)) {
                                             jdbcTemplate.update(
                                                     "UPDATE accounts SET current_balance = current_balance + ? WHERE id = ? AND user_id = ?",
                                                     oldAmount, oldAccId, userId
@@ -467,50 +606,53 @@ public class AccountRecoveryService {
                 } else if ("INCOME".equals(entityType)) {
                     if ("DELETE".equals(opType)) {
                         recordTombstone(entityId.toString(), "INCOME", userId);
-                        if (hasIncomesTable && isPostgres) {
+                        if (hasIncomesTable) {
                             List<Map<String, Object>> existing = jdbcTemplate.queryForList(
                                     "SELECT amount, account_id FROM incomes WHERE id = ? AND user_id = ?",
                                     entityId, userId
                             );
                             if (!existing.isEmpty()) {
-                                BigDecimal oldAmount = getBigDecimal(existing.get(0).get("amount"), BigDecimal.ZERO);
+                                BigDecimal oldAmount = getMoney(existing.get(0).get("amount"), BigDecimal.ZERO);
                                 UUID oldAccId = parseUUID(existing.get(0).get("account_id"));
-                                jdbcTemplate.update("DELETE FROM incomes WHERE id = ? AND user_id = ?", entityId, userId);
-                                if (hasAccountsTable && oldAccId != null) {
+                                int deleted = jdbcTemplate.update(
+                                        "DELETE FROM incomes WHERE id = ? AND user_id = ?", entityId, userId
+                                );
+                                if (deleted == 1 && hasAccountsTable && oldAccId != null && accountBelongsToUser(oldAccId, userId)) {
                                     jdbcTemplate.update(
                                             "UPDATE accounts SET current_balance = current_balance - ? WHERE id = ? AND user_id = ?",
                                             oldAmount, oldAccId, userId
                                     );
                                 }
+                            } else {
+                                resultStatus = "ALREADY_DELETED";
                             }
                         }
                     } else {
                         if (isTombstoned(entityId.toString(), userId)) {
-                            log.info("processBatchSync skipping tombstoned income ID {}", entityId);
-                            processedIds.add(op.getId());
+                            recordProcessedOperation(opId, userId, entityType, entityId.toString(), opType, "SKIPPED_TOMBSTONED");
+                            processedIds.add(opId);
                             continue;
                         }
-                        BigDecimal amount = getBigDecimal(payload.get("amount"), BigDecimal.ZERO);
+                        BigDecimal amount = getMoney(payload.get("amount"), BigDecimal.ZERO);
+                        if (amount.compareTo(BigDecimal.ZERO) < 0) {
+                            rejectedIds.add(opId);
+                            continue;
+                        }
                         String description = getString(payload.get("description"), "Income");
                         Date incomeDate = parseSqlDate(payload.get("incomeDate"), payload.get("transactionDateTime"), payload.get("createdAt"));
                         String notes = getString(payload.get("notes"), null);
                         UUID accId = parseUUID(payload.get("accountId"));
-                        if (accId == null) accId = defaultCashId;
-
-                        if (hasAccountsTable && isPostgres) {
-                            List<UUID> matched = jdbcTemplate.query(
-                                    "SELECT id FROM accounts WHERE id = ? AND user_id = ? LIMIT 1",
-                                    (rs, rowNum) -> UUID.fromString(rs.getString("id")),
-                                    accId, userId
-                            );
-                            if (matched.isEmpty()) {
-                                accId = defaultCashId;
-                            }
+                        if (accId == null) {
+                            accId = defaultCashId;
+                        } else if (hasAccountsTable && !accountBelongsToUser(accId, userId)) {
+                            log.warn("Rejected INCOME op {} referencing unowned account {} for user {}", opId, accId, userId);
+                            rejectedIds.add(opId);
+                            continue;
                         }
 
                         Timestamp createdAt = parseTimestamp(payload.get("createdAt"));
 
-                        if (hasIncomesTable && isPostgres) {
+                        if (hasIncomesTable) {
                             List<Map<String, Object>> existing = jdbcTemplate.queryForList(
                                     "SELECT amount, account_id FROM incomes WHERE id = ? AND user_id = ?",
                                     entityId, userId
@@ -529,7 +671,7 @@ public class AccountRecoveryService {
                                     );
                                 }
                             } else {
-                                BigDecimal oldAmount = getBigDecimal(existing.get(0).get("amount"), BigDecimal.ZERO);
+                                BigDecimal oldAmount = getMoney(existing.get(0).get("amount"), BigDecimal.ZERO);
                                 UUID oldAccId = parseUUID(existing.get(0).get("account_id"));
 
                                 jdbcTemplate.update(
@@ -548,7 +690,7 @@ public class AccountRecoveryService {
                                             );
                                         }
                                     } else {
-                                        if (oldAccId != null) {
+                                        if (oldAccId != null && accountBelongsToUser(oldAccId, userId)) {
                                             jdbcTemplate.update(
                                                     "UPDATE accounts SET current_balance = current_balance - ? WHERE id = ? AND user_id = ?",
                                                     oldAmount, oldAccId, userId
@@ -564,11 +706,50 @@ public class AccountRecoveryService {
                         }
                     }
                 } else if ("TRANSFER".equals(entityType)) {
-                    BigDecimal amount = getBigDecimal(payload.get("amount"), BigDecimal.ZERO);
+                    BigDecimal amount = getMoney(payload.get("amount"), BigDecimal.ZERO);
                     UUID fromAccId = parseUUID(payload.get("fromAccountId"));
                     UUID toAccId = parseUUID(payload.get("toAccountId"));
+                    Date transferDate = parseSqlDate(payload.get("date"), payload.get("transferDate"), payload.get("createdAt"));
+                    String notes = getString(payload.get("notes"), "Self Transfer");
+                    Timestamp createdAt = parseTimestamp(payload.get("createdAt"));
 
-                    if (hasAccountsTable && isPostgres && fromAccId != null && toAccId != null) {
+                    if (amount.compareTo(BigDecimal.ZERO) <= 0 || fromAccId == null || toAccId == null || fromAccId.equals(toAccId)) {
+                        rejectedIds.add(opId);
+                        continue;
+                    }
+                    if (hasAccountsTable && (!accountBelongsToUser(fromAccId, userId) || !accountBelongsToUser(toAccId, userId))) {
+                        log.warn("Rejected TRANSFER op {} referencing unowned account for user {}", opId, userId);
+                        rejectedIds.add(opId);
+                        continue;
+                    }
+
+                    boolean shouldApplyBalance = true;
+                    if (hasTransfersTable) {
+                        int inserted;
+                        if (isPostgres) {
+                            inserted = jdbcTemplate.update(
+                                    "INSERT INTO transfers (id, user_id, from_account_id, to_account_id, amount, transfer_date, notes, created_at) " +
+                                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+                                    entityId, userId, fromAccId, toAccId, amount, transferDate, notes, createdAt
+                            );
+                        } else {
+                            Integer exists = jdbcTemplate.queryForObject(
+                                    "SELECT COUNT(*) FROM transfers WHERE id = ?", Integer.class, entityId
+                            );
+                            if (exists != null && exists > 0) {
+                                inserted = 0;
+                            } else {
+                                inserted = jdbcTemplate.update(
+                                        "INSERT INTO transfers (id, user_id, from_account_id, to_account_id, amount, transfer_date, notes, created_at) " +
+                                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                        entityId, userId, fromAccId, toAccId, amount, transferDate, notes, createdAt
+                                );
+                            }
+                        }
+                        shouldApplyBalance = (inserted == 1);
+                    }
+
+                    if (shouldApplyBalance && hasAccountsTable) {
                         jdbcTemplate.update(
                                 "UPDATE accounts SET current_balance = current_balance - ? WHERE id = ? AND user_id = ?",
                                 amount, fromAccId, userId
@@ -577,6 +758,8 @@ public class AccountRecoveryService {
                                 "UPDATE accounts SET current_balance = current_balance + ? WHERE id = ? AND user_id = ?",
                                 amount, toAccId, userId
                         );
+                    } else if (!shouldApplyBalance) {
+                        resultStatus = "ALREADY_APPLIED";
                     }
                 } else if ("REMINDER".equals(entityType)) {
                     if ("DELETE".equals(opType)) {
@@ -586,12 +769,12 @@ public class AccountRecoveryService {
                         }
                     } else {
                         if (isTombstoned(entityId.toString(), userId)) {
-                            log.info("processBatchSync skipping tombstoned reminder ID {}", entityId);
-                            processedIds.add(op.getId());
+                            recordProcessedOperation(opId, userId, entityType, entityId.toString(), opType, "SKIPPED_TOMBSTONED");
+                            processedIds.add(opId);
                             continue;
                         }
                         String title = getString(payload.get("title"), "Reminder");
-                        BigDecimal amount = getBigDecimal(payload.get("amount"), BigDecimal.ZERO);
+                        BigDecimal amount = getMoney(payload.get("amount"), BigDecimal.ZERO);
                         Date dueDate = parseSqlDate(payload.get("dueDate"), null, null);
                         Date reminderDate = parseSqlDate(payload.get("reminderDate"), null, null);
                         String desc = getString(payload.get("description"), "");
@@ -625,17 +808,22 @@ public class AccountRecoveryService {
                     }
                 }
 
-                processedIds.add(op.getId());
+                // Atomically commit idempotency record in the same DB transaction
+                recordProcessedOperation(opId, userId, entityType, entityId.toString(), opType, resultStatus);
+                processedIds.add(opId);
             } catch (Exception e) {
-                log.warn("Failed to process sync operation: {}", op.getId(), e);
+                log.warn("Failed to process sync operation {}: {}", opId, e.getMessage());
+                rejectedIds.add(opId);
             }
         }
 
+        String status = rejectedIds.isEmpty() ? "SUCCESS" : (processedIds.isEmpty() ? "FAILED" : "PARTIAL");
         return ResponseEntity.ok(BatchSyncResponse.builder()
-                .status("SUCCESS")
+                .status(status)
                 .processedIds(processedIds)
+                .rejectedIds(rejectedIds)
                 .processedCount(processedIds.size())
-                .message("Processed " + processedIds.size() + " operations")
+                .message("Processed " + processedIds.size() + " operation(s), rejected " + rejectedIds.size())
                 .build());
     }
 
@@ -975,37 +1163,33 @@ public class AccountRecoveryService {
 
     @SuppressWarnings("unchecked")
     public void enrichWithRelationalData(UUID userId, Map<String, Object> payload) {
-        if (!isPostgres) return;
+        // Strictly READ-ONLY: never call reconcileUserCashAccounts or mutate balances during pull!
         try {
             if (hasAccountsTable) {
-                reconcileUserCashAccounts(userId);
-
                 List<Map<String, Object>> rows = jdbcTemplate.queryForList(
                         "SELECT id, account_name, account_type, current_balance FROM accounts WHERE user_id = ? " +
                         "ORDER BY (CASE WHEN account_type = 'SYSTEM' OR LOWER(account_name) = 'cash' THEN 0 ELSE 1 END), created_at ASC",
                         userId
                 );
-                if (!rows.isEmpty()) {
-                    List<Map<String, Object>> accList = new ArrayList<>();
-                    boolean cashSeen = false;
-                    for (Map<String, Object> row : rows) {
-                        String name = (String) row.get("account_name");
-                        String type = (String) row.get("account_type");
-                        boolean isCash = "SYSTEM".equalsIgnoreCase(type) || "cash".equalsIgnoreCase(name);
-                        if (isCash) {
-                            if (cashSeen) continue;
-                            cashSeen = true;
-                        }
-                        Map<String, Object> a = new HashMap<>();
-                        a.put("id", String.valueOf(row.get("id")));
-                        a.put("accountName", isCash ? "Cash" : name);
-                        a.put("accountType", isCash ? "SYSTEM" : type);
-                        a.put("currentBalance", row.get("current_balance"));
-                        a.put("deleted", false);
-                        accList.add(a);
+                List<Map<String, Object>> accList = new ArrayList<>();
+                boolean cashSeen = false;
+                for (Map<String, Object> row : rows) {
+                    String name = (String) row.get("account_name");
+                    String type = (String) row.get("account_type");
+                    boolean isCash = "SYSTEM".equalsIgnoreCase(type) || "cash".equalsIgnoreCase(name);
+                    if (isCash) {
+                        if (cashSeen) continue;
+                        cashSeen = true;
                     }
-                    payload.put("accounts", accList);
+                    Map<String, Object> a = new HashMap<>();
+                    a.put("id", String.valueOf(row.get("id")));
+                    a.put("accountName", isCash ? "Cash" : name);
+                    a.put("accountType", isCash ? "SYSTEM" : type);
+                    a.put("currentBalance", row.get("current_balance"));
+                    a.put("deleted", false);
+                    accList.add(a);
                 }
+                payload.put("accounts", accList);
             }
 
             if (hasTombstonesTable) {
@@ -1039,30 +1223,29 @@ public class AccountRecoveryService {
                         "WHERE e.user_id = ? ORDER BY e.created_at DESC",
                         userId
                 );
-                if (!rows.isEmpty()) {
-                    List<Map<String, Object>> expList = new ArrayList<>();
-                    for (Map<String, Object> row : rows) {
-                        String eId = String.valueOf(row.get("id"));
-                        if (isTombstoned(eId, userId)) {
-                            continue;
-                        }
-                        Map<String, Object> e = new HashMap<>();
-                        e.put("id", eId);
-                        e.put("amount", row.get("amount"));
-                        e.put("category", row.get("category"));
-                        e.put("description", row.get("description"));
-                        e.put("expenseDate", row.get("expense_date") != null ? row.get("expense_date").toString() : null);
-                        e.put("notes", row.get("notes"));
-                        e.put("paymentMode", row.get("payment_mode"));
-                        e.put("accountId", row.get("account_id") != null ? String.valueOf(row.get("account_id")) : null);
-                        e.put("accountName", row.get("account_name") != null ? String.valueOf(row.get("account_name")) : "Cash");
-                        e.put("createdAt", formatIsoTimestamp(row.get("created_at")));
-                        e.put("transactionDateTime", formatIsoTimestamp(row.get("created_at")));
-                        e.put("deleted", false);
-                        expList.add(e);
+                List<Map<String, Object>> expList = new ArrayList<>();
+                for (Map<String, Object> row : rows) {
+                    String eId = String.valueOf(row.get("id"));
+                    if (isTombstoned(eId, userId)) {
+                        continue;
                     }
-                    payload.put("expenses", expList);
+                    Map<String, Object> e = new HashMap<>();
+                    e.put("id", eId);
+                    e.put("amount", row.get("amount"));
+                    e.put("category", row.get("category"));
+                    e.put("description", row.get("description"));
+                    e.put("expenseDate", row.get("expense_date") != null ? row.get("expense_date").toString() : null);
+                    e.put("notes", row.get("notes"));
+                    e.put("paymentMode", row.get("payment_mode"));
+                    e.put("accountId", row.get("account_id") != null ? String.valueOf(row.get("account_id")) : null);
+                    e.put("accountName", row.get("account_name") != null ? String.valueOf(row.get("account_name")) : "Cash");
+                    e.put("createdAt", formatIsoTimestamp(row.get("created_at")));
+                    e.put("transactionDateTime", formatIsoTimestamp(row.get("created_at")));
+                    e.put("deleted", false);
+                    expList.add(e);
                 }
+                // Always set list even when empty so stale JSON backups cannot resurrect deleted last expense
+                payload.put("expenses", expList);
             }
 
             if (hasIncomesTable) {
@@ -1072,27 +1255,50 @@ public class AccountRecoveryService {
                         "WHERE i.user_id = ? ORDER BY i.created_at DESC",
                         userId
                 );
-                if (!rows.isEmpty()) {
-                    List<Map<String, Object>> incList = new ArrayList<>();
-                    for (Map<String, Object> row : rows) {
-                        String iId = String.valueOf(row.get("id"));
-                        if (isTombstoned(iId, userId)) {
-                            continue;
-                        }
-                        Map<String, Object> i = new HashMap<>();
-                        i.put("id", iId);
-                        i.put("amount", row.get("amount"));
-                        i.put("description", row.get("description"));
-                        i.put("incomeDate", row.get("income_date") != null ? row.get("income_date").toString() : null);
-                        i.put("notes", row.get("notes"));
-                        i.put("accountId", row.get("account_id") != null ? String.valueOf(row.get("account_id")) : null);
-                        i.put("accountName", row.get("account_name") != null ? String.valueOf(row.get("account_name")) : "Cash");
-                        i.put("createdAt", formatIsoTimestamp(row.get("created_at")));
-                        i.put("transactionDateTime", formatIsoTimestamp(row.get("created_at")));
-                        i.put("deleted", false);
-                        incList.add(i);
+                List<Map<String, Object>> incList = new ArrayList<>();
+                for (Map<String, Object> row : rows) {
+                    String iId = String.valueOf(row.get("id"));
+                    if (isTombstoned(iId, userId)) {
+                        continue;
                     }
-                    payload.put("incomes", incList);
+                    Map<String, Object> i = new HashMap<>();
+                    i.put("id", iId);
+                    i.put("amount", row.get("amount"));
+                    i.put("description", row.get("description"));
+                    i.put("incomeDate", row.get("income_date") != null ? row.get("income_date").toString() : null);
+                    i.put("notes", row.get("notes"));
+                    i.put("accountId", row.get("account_id") != null ? String.valueOf(row.get("account_id")) : null);
+                    i.put("accountName", row.get("account_name") != null ? String.valueOf(row.get("account_name")) : "Cash");
+                    i.put("createdAt", formatIsoTimestamp(row.get("created_at")));
+                    i.put("transactionDateTime", formatIsoTimestamp(row.get("created_at")));
+                    i.put("deleted", false);
+                    incList.add(i);
+                }
+                // Always set list even when empty
+                payload.put("incomes", incList);
+            }
+
+            if (hasTransfersTable) {
+                List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                        "SELECT id, from_account_id, to_account_id, amount, transfer_date, notes, created_at " +
+                        "FROM transfers WHERE user_id = ? ORDER BY created_at DESC",
+                        userId
+                );
+                if (!rows.isEmpty()) {
+                    List<Map<String, Object>> trList = new ArrayList<>();
+                    for (Map<String, Object> row : rows) {
+                        Map<String, Object> t = new HashMap<>();
+                        t.put("id", String.valueOf(row.get("id")));
+                        t.put("fromAccountId", String.valueOf(row.get("from_account_id")));
+                        t.put("toAccountId", String.valueOf(row.get("to_account_id")));
+                        t.put("amount", row.get("amount"));
+                        t.put("date", row.get("transfer_date") != null ? row.get("transfer_date").toString() : null);
+                        t.put("notes", row.get("notes"));
+                        t.put("createdAt", formatIsoTimestamp(row.get("created_at")));
+                        t.put("deleted", false);
+                        trList.add(t);
+                    }
+                    payload.put("transfers", trList);
                 }
             }
         } catch (Exception e) {

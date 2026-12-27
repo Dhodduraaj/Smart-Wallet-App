@@ -1,5 +1,5 @@
 import React, { createContext, useState, useEffect, useContext } from 'react';
-import api, { refreshAccessToken, storeAuthTokens, clearAuthTokens } from '../lib/api.js';
+import api, { refreshAccessToken, storeAuthTokens, clearAuthTokens, authRequestWithColdStartRetry } from '../lib/api.js';
 import { getStoredData, saveStoredData, restoreDbFromBackup, clearLocalDb, generateUUID } from '../lib/db.js';
 import { sync, apiNetwork } from '../lib/sync.js';
 import { enqueueAllLocalRecords } from '../lib/syncQueue.js';
@@ -329,7 +329,7 @@ export const AuthProvider = ({ children }) => {
     };
   }, []);
 
-  const recoverAndSyncLocalAccount = async (email, password, onProgress = null) => {
+  const recoverAndSyncLocalAccount = async (email, password, onProgress = null, options = {}) => {
     window.__isLoggingIn = true;
     try {
       const normalizedEmail = email.trim().toLowerCase();
@@ -387,21 +387,27 @@ export const AuthProvider = ({ children }) => {
 
       let response;
       try {
-        response = await api.post('/api/auth/recover-account', {
+        response = await authRequestWithColdStartRetry('/api/auth/recover-account', {
           localUserId: localUserId,
           email: normalizedEmail,
           password: password,
           fullName: fullName
+        }, {
+          signal: options?.signal,
+          onStatus: (msg) => onProgress?.({ step: 3, title: 'Account recovery completed', detail: msg })
         });
       } catch (err) {
-        // Fallback to recover-and-sync if recover-account returns 404 or fails
+        // Fallback to recover-and-sync if recover-account returns 404
         if (err.response?.status === 404) {
-          response = await api.post('/api/auth/recover-and-sync', {
+          response = await authRequestWithColdStartRetry('/api/auth/recover-and-sync', {
             localUserId: localUserId,
             email: normalizedEmail,
             password: password,
             fullName: fullName,
             payload: payloadData
+          }, {
+            signal: options?.signal,
+            onStatus: (msg) => onProgress?.({ step: 3, title: 'Account recovery completed', detail: msg })
           });
         } else {
           throw err;
@@ -469,7 +475,7 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  const login = async (email, password, onProgress = null) => {
+  const login = async (email, password, onProgress = null, options = {}) => {
     window.__isLoggingIn = true;
     try {
       const normalizedEmail = email.trim().toLowerCase();
@@ -482,7 +488,7 @@ export const AuthProvider = ({ children }) => {
 
       // If user has local financial data on this device, run the full recovery & sync flow
       if (hasData) {
-        return await recoverAndSyncLocalAccount(normalizedEmail, password, onProgress);
+        return await recoverAndSyncLocalAccount(normalizedEmail, password, onProgress, options);
       }
 
       // Otherwise standard login for empty/fresh device
@@ -492,9 +498,12 @@ export const AuthProvider = ({ children }) => {
         detail: 'Connecting to cloud database...'
       });
 
-      const response = await api.post('/api/auth/login', {
+      const response = await authRequestWithColdStartRetry('/api/auth/login', {
         email: normalizedEmail,
         password: password
+      }, {
+        signal: options?.signal,
+        onStatus: (msg) => onProgress?.({ step: 1, title: 'Verifying credentials', detail: msg })
       });
 
       const { token, refreshToken, expiresIn, refreshExpiresIn, userId, fullName } = response.data || {};

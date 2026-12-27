@@ -3,15 +3,17 @@ package com.expensetracker.controller;
 import com.expensetracker.dto.BatchSyncRequest;
 import com.expensetracker.entity.User;
 import com.expensetracker.entity.UserBackup;
-import com.expensetracker.repository.UserRepository;
 import com.expensetracker.repository.UserBackupRepository;
 import com.expensetracker.repository.UserRepository;
 import com.expensetracker.security.JwtTokenProvider;
 import com.expensetracker.service.AccountRecoveryService;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+
 import java.time.LocalDateTime;
 import java.util.*;
 
@@ -25,155 +27,113 @@ public class SyncController {
     private final UserBackupRepository userBackupRepository;
     private final AccountRecoveryService accountRecoveryService;
     private final JwtTokenProvider tokenProvider;
+    private final ObjectMapper objectMapper;
+
+    private UUID resolveAuthenticatedUserId(String authHeader) {
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            return null;
+        }
+        String token = authHeader.substring(7).trim();
+        if (!tokenProvider.validateToken(token)) {
+            return null;
+        }
+        UUID userId = tokenProvider.getUserIdFromJWT(token);
+        if (userId != null) {
+            return userId;
+        }
+        String emailFromToken = tokenProvider.getEmailFromJWT(token);
+        if (emailFromToken != null && !emailFromToken.isBlank()) {
+            return userRepository.findByEmail(emailFromToken.trim().toLowerCase())
+                    .map(User::getId)
+                    .orElse(null);
+        }
+        return null;
+    }
 
     @PostMapping("/batch")
     public ResponseEntity<?> batchSync(
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestBody BatchSyncRequest request) {
-        if (authHeader != null && authHeader.startsWith("Bearer ")) {
-            String token = authHeader.substring(7);
-            if (tokenProvider.validateToken(token)) {
-                UUID authenticatedId = tokenProvider.getUserIdFromJWT(token);
-                if (authenticatedId != null && request != null) {
-                    request.setUserId(authenticatedId);
-                }
-            }
+        UUID authenticatedId = resolveAuthenticatedUserId(authHeader);
+        if (authenticatedId == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("message", "Authentication required for batch sync"));
         }
-        log.info("Received batch sync request for user: {}", request != null ? request.getUserId() : "null");
+        if (request == null || request.getOperations() == null) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("message", "operations payload is required"));
+        }
+        // Always enforce authenticated owner — never trust client-supplied userId
+        request.setUserId(authenticatedId);
+        log.info("Received authenticated batch sync for user: {} ({} ops)", authenticatedId, request.getOperations().size());
         return accountRecoveryService.processBatchSync(request);
     }
 
     @PostMapping("/register")
-    public ResponseEntity<?> register(@RequestBody Map<String, Object> request) {
-        log.info("Received register request: {}", request);
-        String localUserIdStr = (String) request.get("localUserId");
-        String email = (String) request.get("email");
-
-        if (localUserIdStr == null || email == null) {
-            return ResponseEntity.badRequest().body(Map.of("message", "localUserId and email are required"));
+    public ResponseEntity<?> register(
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestBody Map<String, Object> request) {
+        UUID authenticatedId = resolveAuthenticatedUserId(authHeader);
+        if (authenticatedId == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("message", "Authentication required for snapshot backup"));
         }
-
-        UUID localUserId = UUID.fromString(localUserIdStr);
-
-        // Check if user already exists
-        Optional<User> existingUser = userRepository.findById(localUserId);
-        if (existingUser.isEmpty()) {
-            // Check if email is already taken by another user ID (e.g. from previous
-            // installation)
-            Optional<User> userByEmail = userRepository.findByEmail(email);
-            if (userByEmail.isPresent()) {
-                localUserId = userByEmail.get().getId();
-                log.info("Email {} already exists under ID: {}. Linking local record to existing cloud user.", email,
-                        localUserId);
-            } else {
-                User user = User.builder()
-                        .id(localUserId)
-                        .email(email)
-                        .onboardingCompleted(true)
-                        .build();
-                userRepository.save(user);
-                log.info("Registered new user record: {}", email);
-            }
-        }
-
-        // Sanitize deleted records from payload before storing backup
-        sanitizeRequestPayload(request);
-
-        // Save full JSON backup
-        try {
-            String payload = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(request);
-            UserBackup backup = userBackupRepository.findById(localUserId)
-                    .orElse(new UserBackup());
-            backup.setUserId(localUserId);
-            backup.setPayload(payload);
-            backup.setLastSync(LocalDateTime.now());
-            userBackupRepository.save(backup);
-            log.info("Saved user backup for {}", email);
-        } catch (Exception e) {
-            log.error("Failed to serialize and save backup", e);
-            return ResponseEntity.internalServerError().body(Map.of("message", "Failed to store user backup"));
-        }
-
-        // Sync relational tables if payload map is provided
-        try {
-            Object p = request.get("payload");
-            if (p instanceof Map) {
-                @SuppressWarnings("unchecked")
-                Map<String, Object> payloadMap = (Map<String, Object>) p;
-                accountRecoveryService.syncRelationalTables(localUserId, payloadMap, new HashMap<>());
-            }
-        } catch (Exception e) {
-            log.warn("Non-fatal relational sync warning in SyncController.register: {}", e.getMessage());
-        }
-
-        return ResponseEntity.ok(Map.of("status", "success", "message", "User backup registered successfully", "userId",
-                localUserId.toString()));
+        return saveBackupSnapshotOnly(authenticatedId, request, "User backup registered successfully");
     }
 
     @PostMapping("/update")
-    public ResponseEntity<?> update(@RequestBody Map<String, Object> request) {
-        log.info("Received update request: {}", request);
-        String localUserIdStr = (String) request.get("localUserId");
+    public ResponseEntity<?> update(
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
+            @RequestBody Map<String, Object> request) {
+        UUID authenticatedId = resolveAuthenticatedUserId(authHeader);
+        if (authenticatedId == null) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("message", "Authentication required for snapshot backup"));
+        }
+        return saveBackupSnapshotOnly(authenticatedId, request, "Backup updated successfully");
+    }
 
-        if (localUserIdStr == null) {
-            return ResponseEntity.badRequest().body(Map.of("message", "localUserId is required"));
+    /**
+     * Persists the JSON backup snapshot (used by People, People Ledger, settings, profile)
+     * WITHOUT overwriting relational financial tables (accounts, expenses, incomes, transfers).
+     * All financial mutations MUST go through /api/sync/batch with persistent idempotency.
+     */
+    private ResponseEntity<?> saveBackupSnapshotOnly(UUID authenticatedId, Map<String, Object> request, String successMessage) {
+        if (request == null) {
+            return ResponseEntity.badRequest().body(Map.of("message", "Request body is required"));
         }
 
-        UUID localUserId = UUID.fromString(localUserIdStr);
-
-        // Create user if not exists (auto-register fallback)
-        Optional<User> existingUser = userRepository.findById(localUserId);
+        Optional<User> existingUser = userRepository.findById(authenticatedId);
         if (existingUser.isEmpty()) {
-            String email = (String) request.get("email");
-            if (email != null) {
-                Optional<User> userByEmail = userRepository.findByEmail(email);
-                if (userByEmail.isPresent()) {
-                    localUserId = userByEmail.get().getId();
-                } else {
-                    User user = User.builder()
-                            .id(localUserId)
-                            .email(email)
-                            .onboardingCompleted(true)
-                            .build();
-                    userRepository.save(user);
-                    log.info("Auto-registered user during update: {}", email);
-                }
-            } else {
-                return ResponseEntity.badRequest().body(Map.of("message", "User not found and email is missing"));
-            }
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("message", "Authenticated user not found"));
         }
 
-        // Sanitize deleted records from payload before storing backup
+        // Enforce authenticated identity inside stored backup
+        request.put("localUserId", authenticatedId.toString());
+        request.put("userId", authenticatedId.toString());
         sanitizeRequestPayload(request);
 
-        // Save full JSON backup
         try {
-            String payload = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(request);
-            UserBackup backup = userBackupRepository.findById(localUserId)
+            String payload = objectMapper.writeValueAsString(request);
+            UserBackup backup = userBackupRepository.findById(authenticatedId)
                     .orElse(new UserBackup());
-            backup.setUserId(localUserId);
+            backup.setUserId(authenticatedId);
             backup.setPayload(payload);
             backup.setLastSync(LocalDateTime.now());
             userBackupRepository.save(backup);
-            log.info("Updated backup payload for user ID: {}", localUserId);
+            log.info("Saved JSON backup snapshot (relational balances preserved) for user ID: {}", authenticatedId);
         } catch (Exception e) {
-            log.error("Failed to serialize and save backup update", e);
-            return ResponseEntity.internalServerError().body(Map.of("message", "Failed to update backup"));
+            log.error("Failed to serialize and save backup snapshot for user {}", authenticatedId, e);
+            return ResponseEntity.internalServerError()
+                    .body(Map.of("message", "Failed to store user backup"));
         }
 
-        // Sync relational tables if payload map is provided
-        try {
-            Object p = request.get("payload");
-            if (p instanceof Map) {
-                @SuppressWarnings("unchecked")
-                Map<String, Object> payloadMap = (Map<String, Object>) p;
-                accountRecoveryService.syncRelationalTables(localUserId, payloadMap, new HashMap<>());
-            }
-        } catch (Exception e) {
-            log.warn("Non-fatal relational sync warning in SyncController.update: {}", e.getMessage());
-        }
-
-        return ResponseEntity.ok(Map.of("status", "success", "message", "Backup updated successfully"));
+        return ResponseEntity.ok(Map.of(
+                "status", "success",
+                "message", successMessage,
+                "userId", authenticatedId.toString()
+        ));
     }
 
     @GetMapping("/pull")
@@ -181,51 +141,20 @@ public class SyncController {
             @RequestHeader(value = "Authorization", required = false) String authHeader,
             @RequestParam(required = false) String email,
             @RequestParam(required = false) String userId) {
-        log.info("Received pull request: email={}, userId={}", email, userId);
-        UUID targetUserId = null;
-
-        if (authHeader != null && authHeader.startsWith("Bearer ")) {
-            try {
-                String token = authHeader.substring(7);
-                if (tokenProvider.validateToken(token)) {
-                    targetUserId = tokenProvider.getUserIdFromJWT(token);
-                    if (targetUserId == null) {
-                        String emailFromToken = tokenProvider.getEmailFromJWT(token);
-                        if (emailFromToken != null) {
-                            Optional<User> u = userRepository.findByEmail(emailFromToken.trim().toLowerCase());
-                            if (u.isPresent()) targetUserId = u.get().getId();
-                        }
-                    }
-                }
-            } catch (Exception ignored) {}
-        }
-
-        if (targetUserId == null && userId != null && !userId.trim().isEmpty()) {
-            try {
-                targetUserId = UUID.fromString(userId.trim());
-            } catch (Exception ignored) {}
-        }
-        if (targetUserId == null && email != null && !email.trim().isEmpty()) {
-            Optional<User> userOpt = userRepository.findByEmail(email.trim().toLowerCase());
-            if (userOpt.isPresent()) {
-                targetUserId = userOpt.get().getId();
-            }
-        }
-
+        UUID targetUserId = resolveAuthenticatedUserId(authHeader);
         if (targetUserId == null) {
-            log.warn("User lookup failed for pull: email={}, userId={}", email, userId);
-            return ResponseEntity.status(404).body(Map.of("message", "User not found"));
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("message", "Authentication required to pull data"));
         }
 
         Map<String, Object> finalPayload = new HashMap<>();
 
-        // 1. First load from JSON backup snapshot if present
+        // 1. Load non-relational data (People, People Ledger, settings, profile) from JSON backup
         Optional<UserBackup> backupOpt = userBackupRepository.findById(targetUserId);
         if (backupOpt.isPresent() && backupOpt.get().getPayload() != null) {
             try {
                 @SuppressWarnings("unchecked")
-                Map<String, Object> parsed = new com.fasterxml.jackson.databind.ObjectMapper()
-                        .readValue(backupOpt.get().getPayload(), Map.class);
+                Map<String, Object> parsed = objectMapper.readValue(backupOpt.get().getPayload(), Map.class);
                 if (parsed != null) {
                     Object inner = parsed.get("payload");
                     if (inner instanceof Map) {
@@ -237,14 +166,14 @@ public class SyncController {
                     }
                 }
             } catch (Exception e) {
-                log.warn("Failed to parse user backup JSON: {}", e.getMessage());
+                log.warn("Failed to parse user backup JSON for user {}: {}", targetUserId, e.getMessage());
             }
         }
 
-        // 2. Overlay with latest relational tables (accounts with live balances, expenses, incomes)
+        // 2. Overlay authoritative relational tables (read-only: NO balance mutations, NO reconciliation)
         accountRecoveryService.enrichWithRelationalData(targetUserId, finalPayload);
 
-        // 3. Strip any tombstoned items from finalPayload collections so stale JSON backups never resurrect deleted items
+        // 3. Strip any tombstoned items from finalPayload collections so stale JSON never resurrects deletions
         Object delObj = finalPayload.get("deletedIds");
         if (delObj instanceof List<?>) {
             Set<String> deletedIdSet = new HashSet<>();
@@ -266,7 +195,7 @@ public class SyncController {
         response.put("email", email);
         response.put("payload", finalPayload);
 
-        log.info("Successfully assembled pull payload for user ID: {}", targetUserId);
+        log.info("Assembled read-only pull payload for user ID: {}", targetUserId);
         return ResponseEntity.ok(response);
     }
 

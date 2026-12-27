@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuth, hasLocalFinancialData } from '../context/AuthContext';
 import { getStoredData } from '../lib/db';
@@ -42,7 +42,9 @@ const Login = () => {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [loginStatusText, setLoginStatusText] = useState('');
   const [localDataInfo, setLocalDataInfo] = useState(null);
+  const abortControllerRef = useRef(null);
 
   // Migration status state
   const [migrationOpen, setMigrationOpen] = useState(false);
@@ -93,19 +95,36 @@ const Login = () => {
 
   const handleMigrationProgress = (progress) => {
     setMigrationStep(progress.step);
-    setMigrationStatusText(progress.detail || progress.title || '');
+    const msg = progress.detail || progress.title || '';
+    setMigrationStatusText(msg);
+    setLoginStatusText(msg);
+  };
+
+  const handleCancelLogin = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setSubmitting(false);
+    setLoginStatusText('');
+    setMigrationOpen(false);
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (submitting) return;
     if (!email || !password) {
       setError('Please fill in all fields');
       return;
     }
-    
+
     setError('');
     setMigrationError('');
     setSubmitting(true);
+    setLoginStatusText('Connecting to server...');
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     const hasData = localDataInfo && localDataInfo.totalRecords > 0;
     if (hasData) {
@@ -115,8 +134,8 @@ const Login = () => {
     }
 
     try {
-      await login(email, password, handleMigrationProgress);
-      
+      await login(email, password, handleMigrationProgress, { signal: controller.signal });
+
       if (hasData) {
         setMigrationStep(5);
         setMigrationStatusText('Migration completed successfully!');
@@ -130,14 +149,20 @@ const Login = () => {
         navigate('/');
       }
     } catch (err) {
-      const msg = err.response?.data?.message || err.message || 'Invalid email or password. Please try again.';
-      if (hasData) {
-        setMigrationError(msg);
+      if (err.name === 'AbortError') {
+        setError('Login cancelled.');
       } else {
-        setError(msg);
+        const msg = err.response?.data?.message || err.message || 'Invalid email or password. Please try again.';
+        if (hasData) {
+          setMigrationError(msg);
+        } else {
+          setError(msg);
+        }
       }
     } finally {
+      abortControllerRef.current = null;
       setSubmitting(false);
+      setLoginStatusText('');
     }
   };
 
@@ -255,6 +280,18 @@ const Login = () => {
                   'Log In'
                 )}
               </Button>
+              {submitting && (
+                <Box sx={{ textAlign: 'center', mt: -1 }}>
+                  {loginStatusText && (
+                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.5 }}>
+                      {loginStatusText}
+                    </Typography>
+                  )}
+                  <Button size="small" color="inherit" onClick={handleCancelLogin} sx={{ textTransform: 'none', opacity: 0.8 }}>
+                    Cancel
+                  </Button>
+                </Box>
+              )}
             </Box>
           </form>
 

@@ -12,10 +12,9 @@ export const syncClient = axios.create({
   headers: {
     'Content-Type': 'application/json',
   },
-  timeout: 30000, // 30s timeout to prevent infinite hanging
+  timeout: 30000, // 30s timeout for batch sync
 });
 
-// Attach JWT token to every request
 syncClient.interceptors.request.use(
   (config) => {
     const token = localStorage.getItem('token');
@@ -27,7 +26,6 @@ syncClient.interceptors.request.use(
   (error) => Promise.reject(error)
 );
 
-// Response interceptor to automatically refresh expired access token and retry sync request
 syncClient.interceptors.response.use(
   (response) => response,
   async (error) => {
@@ -52,11 +50,12 @@ syncClient.interceptors.response.use(
 
 let isProcessing = false;
 let retryTimeout = null;
-let currentStatus = navigator.onLine ? 'SYNCED' : 'OFFLINE';
 let lastSyncTimestamp = null;
 let lastSyncError = null;
+let legacyRecovered = false;
 
-// Read queue from local storage
+const normId = (id) => String(id || '').trim().toLowerCase();
+
 export function getStoredQueue() {
   try {
     const raw = localStorage.getItem(QUEUE_STORAGE_KEY);
@@ -67,7 +66,6 @@ export function getStoredQueue() {
   }
 }
 
-// Save queue to local storage and Preferences
 export function saveStoredQueue(queue) {
   try {
     const raw = JSON.stringify(queue);
@@ -79,105 +77,151 @@ export function saveStoredQueue(queue) {
   dispatchStatusChange();
 }
 
-// Dispatch event so UI components can update their sync status indicator
-function dispatchStatusChange() {
+/**
+ * Safe startup recovery for interrupted 'SYNCING' queue operations:
+ * - Legacy ops (no schemaVersion >= 2) are quarantined as 'NEEDS_REVIEW' so they
+ *   are NEVER blindly replayed against accounts without server-side idempotency.
+ * - New v2 ops (which carry durable server-side operation_id idempotency) are
+ *   safely reset to 'PENDING' for automatic retry.
+ */
+export function recoverInterruptedOperations() {
   const queue = getStoredQueue();
-  const pendingCount = queue.filter(q => q.status !== 'SYNCED').length;
+  let changed = false;
+  for (const op of queue) {
+    if (!op) continue;
+    if (op.schemaVersion >= 2) {
+      if (op.status === 'SYNCING') {
+        op.status = 'PENDING';
+        op.lastError = null;
+        changed = true;
+      }
+    } else if (op.status === 'SYNCING' || op.status === 'FAILED' || op.status === 'PENDING') {
+      op.status = 'NEEDS_REVIEW';
+      op.lastError = `Legacy ${op.status} operation quarantined to prevent double-application or stale balance overwrite.`;
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveStoredQueue(queue);
+  }
+  legacyRecovered = true;
+}
 
-  if (!navigator.onLine) {
-    currentStatus = 'OFFLINE';
+function computeStatus(queue) {
+  const pendingCount = queue.filter(q => q.status === 'PENDING' || q.status === 'SYNCING').length;
+  const failedCount = queue.filter(q => q.status === 'FAILED').length;
+  const reviewCount = queue.filter(q => q.status === 'NEEDS_REVIEW').length;
+  const activeCount = pendingCount + failedCount;
+  const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+
+  let status = 'SYNCED';
+  if (!isOnline) {
+    status = 'OFFLINE';
   } else if (isProcessing) {
-    currentStatus = 'SYNCING';
-  } else if (lastSyncError && pendingCount > 0) {
-    currentStatus = 'FAILED';
+    status = 'SYNCING';
+  } else if (reviewCount > 0) {
+    status = 'NEEDS_REVIEW';
+  } else if (failedCount > 0) {
+    status = 'FAILED';
   } else if (pendingCount > 0) {
-    currentStatus = 'PENDING';
-  } else {
-    currentStatus = 'SYNCED';
+    status = 'PENDING';
   }
 
+  return {
+    status,
+    pendingCount: activeCount,
+    queuedCount: pendingCount,
+    failedCount,
+    reviewCount,
+    lastSyncTimestamp,
+    lastSyncError,
+    isOnline,
+  };
+}
+
+function dispatchStatusChange() {
+  const info = computeStatus(getStoredQueue());
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-    window.dispatchEvent(
-      new CustomEvent('sync-status-changed', {
-        detail: {
-          status: currentStatus,
-          pendingCount,
-          lastSyncTimestamp,
-          lastSyncError,
-          isOnline: navigator.onLine,
-        },
-      })
-    );
+    window.dispatchEvent(new CustomEvent('sync-status-changed', { detail: info }));
   }
 }
 
 export function getSyncStatus() {
-  const queue = getStoredQueue();
-  const pendingCount = queue.filter(q => q.status !== 'SYNCED').length;
-  return {
-    status: currentStatus,
-    pendingCount,
-    lastSyncTimestamp,
-    lastSyncError,
-    isOnline: navigator.onLine,
-  };
+  if (!legacyRecovered) {
+    recoverInterruptedOperations();
+  }
+  return computeStatus(getStoredQueue());
 }
 
 /**
- * Enqueue a financial operation into the persistent outbox
+ * Enqueue a financial operation into the persistent outbox.
+ * Uses case-insensitive entityId deduplication and preserves previousAmount/previousAccountId
+ * for accurate offline balance reconciliation during merge.
  */
-export function enqueueOperation({ entityType, operationType, entityId, payload }) {
+export function enqueueOperation({ entityType, operationType, entityId, payload, previousAmount, previousAccountId }) {
+  if (!legacyRecovered) {
+    recoverInterruptedOperations();
+  }
   const store = getStoredData();
   const userId = store.localUserId || generateUUID();
   const queue = getStoredQueue();
+  const targetId = normId(entityId);
+  const normType = String(entityType || '').trim().toUpperCase();
 
-  // Deduplicate / Coalesce operations on the same entity
   const existingIdx = queue.findIndex(
-    q => q.entityId === entityId && q.status !== 'SYNCED'
+    q => normId(q.entityId) === targetId &&
+         String(q.entityType || '').trim().toUpperCase() === normType &&
+         (q.status === 'PENDING' || q.status === 'FAILED')
   );
 
   if (existingIdx !== -1) {
     const existing = queue[existingIdx];
-    // If it was a CREATE and now a DELETE arrives, it was never synced to server: remove it
+    // CREATE + DELETE before server ever saw it: cancel cleanly
     if (existing.operationType === 'CREATE' && operationType === 'DELETE') {
       queue.splice(existingIdx, 1);
       saveStoredQueue(queue);
       return;
     }
-    // If it was a CREATE and an UPDATE arrives, keep it as CREATE with updated payload
+    // CREATE + UPDATE: keep as CREATE with updated payload (rotate op id since never committed)
     if (existing.operationType === 'CREATE' && operationType === 'UPDATE') {
       queue[existingIdx].payload = { ...existing.payload, ...payload };
       queue[existingIdx].createdAt = new Date().toISOString();
+      queue[existingIdx].id = generateUUID();
       saveStoredQueue(queue);
-      scheduleProcess(200);
+      scheduleProcess(250);
       return;
     }
-    // If it was an UPDATE and an UPDATE arrives, merge payloads
+    // UPDATE + UPDATE: keep original previousAmount/previousAccountId so delta stays exact!
     if (existing.operationType === 'UPDATE' && operationType === 'UPDATE') {
       queue[existingIdx].payload = { ...existing.payload, ...payload };
       queue[existingIdx].createdAt = new Date().toISOString();
+      queue[existingIdx].id = generateUUID();
       saveStoredQueue(queue);
-      scheduleProcess(200);
+      scheduleProcess(250);
       return;
     }
-    // If an UPDATE is followed by a DELETE, change to DELETE
+    // UPDATE + DELETE: change to DELETE preserving original previousAmount/previousAccountId
     if (existing.operationType === 'UPDATE' && operationType === 'DELETE') {
       queue[existingIdx].operationType = 'DELETE';
       queue[existingIdx].payload = payload;
       queue[existingIdx].createdAt = new Date().toISOString();
+      queue[existingIdx].id = generateUUID();
       saveStoredQueue(queue);
-      scheduleProcess(200);
+      scheduleProcess(250);
       return;
     }
   }
 
   const op = {
     id: generateUUID(),
+    schemaVersion: 2,
     entityId: String(entityId),
-    entityType, // 'EXPENSE' | 'INCOME' | 'ACCOUNT' | 'TRANSFER' | 'REMINDER'
-    operationType, // 'CREATE' | 'UPDATE' | 'DELETE'
+    entityType: normType,
+    operationType: String(operationType || 'CREATE').trim().toUpperCase(),
     userId,
     payload,
+    ...(previousAmount !== undefined ? { previousAmount } : {}),
+    ...(previousAccountId !== undefined ? { previousAccountId } : {}),
     createdAt: new Date().toISOString(),
     retryCount: 0,
     lastError: null,
@@ -186,100 +230,48 @@ export function enqueueOperation({ entityType, operationType, entityId, payload 
 
   queue.push(op);
   saveStoredQueue(queue);
-  scheduleProcess(200);
+  scheduleProcess(250);
 }
 
 /**
  * Enqueue all local financial records for background migration/sync
- * (Used after account recovery or initial setup without blocking the UI)
+ * (Used after fresh local-to-cloud account recovery only)
  */
 export function enqueueAllLocalRecords() {
   const store = getStoredData();
   if (!store || !store.data) return;
 
-  const accounts = store.data.accounts || [];
-  const expenses = store.data.expenses || [];
-  const incomes = store.data.incomes || [];
-  const transfers = store.data.transfers || [];
-  const reminders = store.data.reminders || [];
-
-  // Enqueue accounts first
-  accounts.forEach(acc => {
-    enqueueOperation({
-      entityType: 'ACCOUNT',
-      operationType: 'CREATE',
-      entityId: acc.id,
-      payload: acc,
-    });
+  (store.data.accounts || []).forEach(acc => {
+    enqueueOperation({ entityType: 'ACCOUNT', operationType: 'CREATE', entityId: acc.id, payload: acc });
   });
-
-  // Enqueue expenses
-  expenses.forEach(exp => {
+  (store.data.expenses || []).forEach(exp => {
     if (!exp.deleted) {
-      enqueueOperation({
-        entityType: 'EXPENSE',
-        operationType: 'CREATE',
-        entityId: exp.id,
-        payload: exp,
-      });
+      enqueueOperation({ entityType: 'EXPENSE', operationType: 'CREATE', entityId: exp.id, payload: exp });
     }
   });
-
-  // Enqueue incomes
-  incomes.forEach(inc => {
+  (store.data.incomes || []).forEach(inc => {
     if (!inc.deleted) {
-      enqueueOperation({
-        entityType: 'INCOME',
-        operationType: 'CREATE',
-        entityId: inc.id,
-        payload: inc,
-      });
+      enqueueOperation({ entityType: 'INCOME', operationType: 'CREATE', entityId: inc.id, payload: inc });
     }
   });
-
-  // Enqueue transfers
-  transfers.forEach(tr => {
-    enqueueOperation({
-      entityType: 'TRANSFER',
-      operationType: 'CREATE',
-      entityId: tr.id,
-      payload: tr,
-    });
+  (store.data.transfers || []).forEach(tr => {
+    if (!tr.deleted) {
+      enqueueOperation({ entityType: 'TRANSFER', operationType: 'CREATE', entityId: tr.id, payload: tr });
+    }
   });
-
-  // Enqueue reminders
-  reminders.forEach(rem => {
-    enqueueOperation({
-      entityType: 'REMINDER',
-      operationType: 'CREATE',
-      entityId: rem.id,
-      payload: rem,
-    });
+  (store.data.reminders || []).forEach(rem => {
+    if (!rem.deleted) {
+      enqueueOperation({ entityType: 'REMINDER', operationType: 'CREATE', entityId: rem.id, payload: rem });
+    }
   });
-
-  // Enqueue people
-  const people = store.data.people || [];
-  people.forEach(p => {
+  (store.data.people || []).forEach(p => {
     if (!p.deleted) {
-      enqueueOperation({
-        entityType: 'PERSON',
-        operationType: 'CREATE',
-        entityId: p.id,
-        payload: p,
-      });
+      enqueueOperation({ entityType: 'PERSON', operationType: 'CREATE', entityId: p.id, payload: p });
     }
   });
-
-  // Enqueue people ledger
-  const peopleLedger = store.data.peopleLedger || [];
-  peopleLedger.forEach(l => {
+  (store.data.peopleLedger || []).forEach(l => {
     if (!l.deleted) {
-      enqueueOperation({
-        entityType: 'PEOPLE_LEDGER',
-        operationType: 'CREATE',
-        entityId: l.id,
-        payload: l,
-      });
+      enqueueOperation({ entityType: 'PEOPLE_LEDGER', operationType: 'CREATE', entityId: l.id, payload: l });
     }
   });
 
@@ -293,50 +285,43 @@ function scheduleProcess(delayMs = 500) {
   }, delayMs);
 }
 
-/**
- * Process pending items in the sync queue independently in the background
- */
 export async function processQueue() {
-  if (isProcessing) return;
-  if (!navigator.onLine) {
-    currentStatus = 'OFFLINE';
+  if (isProcessing) return { inProgress: true };
+  if (!legacyRecovered) {
+    recoverInterruptedOperations();
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
     dispatchStatusChange();
-    return;
+    return { offline: true };
   }
 
   const store = getStoredData();
   const token = localStorage.getItem('token');
-
-  // Must be authenticated to sync with cloud
   if (!store || !store.isAuthenticated || !store.localUserId || !token) {
     dispatchStatusChange();
-    return;
+    return { unauthenticated: true };
   }
 
   const queue = getStoredQueue();
   const pendingOps = queue.filter(q => q.status === 'PENDING' || q.status === 'FAILED');
 
   if (pendingOps.length === 0) {
-    // If queue is empty, do a fast snapshot update of user_backup if needed
     lastSyncError = null;
-    currentStatus = 'SYNCED';
     dispatchStatusChange();
-    return;
+    return { processedCount: 0, rejectedCount: 0 };
   }
 
   isProcessing = true;
-  currentStatus = 'SYNCING';
   dispatchStatusChange();
 
-  // Take up to 25 operations in one batch to ensure fast HTTP request times
   const batch = pendingOps.slice(0, 25);
-  const batchIds = new Set(batch.map(b => b.id));
+  const batchIdSet = new Set(batch.map(b => b.id));
 
-  // Mark in-flight
-  batch.forEach(b => {
-    b.status = 'SYNCING';
-  });
-  saveStoredQueue(queue);
+  // Mark only this batch in-flight (preserving any concurrent ops added later)
+  const freshBeforeSend = getStoredQueue().map(q =>
+    batchIdSet.has(q.id) ? { ...q, status: 'SYNCING' } : q
+  );
+  saveStoredQueue(freshBeforeSend);
 
   try {
     const payload = {
@@ -355,69 +340,99 @@ export async function processQueue() {
     const response = await syncClient.post('/api/sync/batch', payload);
 
     if (response.status === 200 && response.data) {
-      const processedIds = new Set(response.data.processedIds || batch.map(b => b.id));
+      const processedIds = new Set(response.data.processedIds || []);
+      const rejectedIds = new Set(response.data.rejectedIds || []);
 
-      // Remove successfully processed operations from the queue
-      const remainingQueue = getStoredQueue().filter(q => !processedIds.has(q.id));
-      saveStoredQueue(remainingQueue);
-
-      lastSyncTimestamp = new Date().toISOString();
-      lastSyncError = null;
-
-      // Update store lastSync with fresh snapshot
-      const freshStore = getStoredData();
-      freshStore.lastSync = lastSyncTimestamp;
-      saveStoredData(freshStore);
-
-      window.dispatchEvent(new CustomEvent('sync-completed'));
-      window.dispatchEvent(new CustomEvent('financial-data-changed'));
-
-      // If more operations remain, schedule next batch immediately
-      if (remainingQueue.some(q => q.status === 'PENDING' || q.status === 'FAILED')) {
-        scheduleProcess(100);
+      // Re-read fresh queue so operations enqueued while HTTP was in-flight are NEVER lost!
+      const latestQueue = getStoredQueue();
+      const updatedQueue = [];
+      for (const q of latestQueue) {
+        if (processedIds.has(q.id)) {
+          continue; // acknowledged by server -> remove
+        }
+        if (rejectedIds.has(q.id)) {
+          updatedQueue.push({
+            ...q,
+            status: 'FAILED',
+            retryCount: (q.retryCount || 0) + 1,
+            lastError: 'Server rejected operation',
+          });
+          continue;
+        }
+        if (batchIdSet.has(q.id) && q.status === 'SYNCING') {
+          updatedQueue.push({
+            ...q,
+            status: 'PENDING',
+            lastError: 'Awaiting server acknowledgement',
+          });
+          continue;
+        }
+        updatedQueue.push(q);
       }
+      saveStoredQueue(updatedQueue);
+
+      if (rejectedIds.size === 0) {
+        lastSyncTimestamp = new Date().toISOString();
+        lastSyncError = null;
+        const freshStore = getStoredData();
+        freshStore.lastSync = lastSyncTimestamp;
+        saveStoredData(freshStore);
+      } else {
+        lastSyncError = `${rejectedIds.size} operation(s) rejected by server.`;
+      }
+
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('sync-completed'));
+        window.dispatchEvent(new CustomEvent('financial-data-changed'));
+      }
+
+      if (updatedQueue.some(q => q.status === 'PENDING')) {
+        scheduleProcess(150);
+      }
+
+      return { processedCount: processedIds.size, rejectedCount: rejectedIds.size };
     }
   } catch (err) {
     console.warn('[SyncQueue] Batch sync failed:', err.message);
     lastSyncError = err.response?.data?.message || err.message || 'Network sync error';
 
-    // If 401 Unauthorized, session token expired on server: do not hammer server
-    if (err.response?.status === 401) {
-      console.warn('[SyncQueue] 401 Unauthorized during sync. Pausing queue until user re-authenticates.');
-      batch.forEach(b => {
-        b.status = 'FAILED';
-        b.lastError = 'Session expired';
-      });
-      saveStoredQueue(queue);
-      isProcessing = false;
-      dispatchStatusChange();
-      return;
+    const latestQueue = getStoredQueue();
+    const isAuthFailure = err.response?.status === 401;
+    const updatedQueue = latestQueue.map(q => {
+      if (!batchIdSet.has(q.id)) return q;
+      return {
+        ...q,
+        status: 'FAILED',
+        retryCount: (q.retryCount || 0) + (isAuthFailure ? 0 : 1),
+        lastError: isAuthFailure ? 'Session expired' : lastSyncError,
+      };
+    });
+    saveStoredQueue(updatedQueue);
+
+    if (!isAuthFailure) {
+      const maxRetries = Math.max(...updatedQueue.filter(q => batchIdSet.has(q.id)).map(b => b.retryCount || 0), 1);
+      const backoffDelay = Math.min(60000, Math.max(5000, Math.pow(2, maxRetries) * 1000));
+      scheduleProcess(backoffDelay);
     }
 
-    // Increment retry counts and mark failed
-    batch.forEach(b => {
-      b.status = 'FAILED';
-      b.retryCount = (b.retryCount || 0) + 1;
-      b.lastError = lastSyncError;
-    });
-    saveStoredQueue(queue);
-
-    // Exponential backoff retry (min 5s, max 60s)
-    const maxRetries = Math.max(...batch.map(b => b.retryCount || 0));
-    const backoffDelay = Math.min(60000, Math.max(5000, Math.pow(2, maxRetries) * 1000));
-    scheduleProcess(backoffDelay);
+    return { processedCount: 0, rejectedCount: batch.length, error: lastSyncError };
   } finally {
     isProcessing = false;
     dispatchStatusChange();
   }
 }
 
-// Background event hooks for auto-sync
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('online', () => {
+    recoverInterruptedOperations();
     const queue = getStoredQueue();
     if (queue.some(q => q.status === 'PENDING' || q.status === 'FAILED')) {
       scheduleProcess(2000);
+    }
+  });
+  window.addEventListener('storage', (e) => {
+    if (e && e.key === QUEUE_STORAGE_KEY) {
+      dispatchStatusChange();
     }
   });
 }

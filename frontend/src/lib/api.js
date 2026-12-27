@@ -109,7 +109,7 @@ const customOfflineAdapter = async (config) => {
       }
     }
 
-    // 3. Accounts CRUD
+    // 3. Accounts CRUD (operation queue is sole authoritative sync path)
     if (cleanUrl.endsWith('/api/accounts')) {
       if (method === 'GET') {
         const accounts = await localDb.getLocalAccounts();
@@ -118,7 +118,6 @@ const customOfflineAdapter = async (config) => {
       if (method === 'POST') {
         const payload = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
         const created = await localDb.saveLocalAccount(payload, false);
-        setTimeout(() => sync(), 100);
         return mockResponse(created, 201);
       }
     }
@@ -134,17 +133,15 @@ const customOfflineAdapter = async (config) => {
       if (method === 'PUT') {
         const payload = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
         const updated = await localDb.saveLocalAccount({ ...payload, id }, false);
-        setTimeout(() => sync(), 100);
         return mockResponse(updated);
       }
       if (method === 'DELETE') {
         await localDb.deleteLocalAccount(id, false);
-        setTimeout(() => sync(), 100);
         return mockResponse(null, 204);
       }
     }
 
-    // 4. Expenses CRUD
+    // 4. Expenses CRUD (operation queue is sole authoritative sync path)
     if (cleanUrl.endsWith('/api/expenses')) {
       if (method === 'GET') {
         const res = await localDb.getLocalExpenses(queryParams);
@@ -153,7 +150,6 @@ const customOfflineAdapter = async (config) => {
       if (method === 'POST') {
         const payload = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
         const created = await localDb.saveLocalExpense(payload, false);
-        setTimeout(() => sync(), 100);
         return mockResponse(created, 201);
       }
     }
@@ -169,17 +165,15 @@ const customOfflineAdapter = async (config) => {
       if (method === 'PUT') {
         const payload = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
         const updated = await localDb.saveLocalExpense({ ...payload, id }, false);
-        setTimeout(() => sync(), 100);
         return mockResponse(updated);
       }
       if (method === 'DELETE') {
         await localDb.deleteLocalExpense(id, false);
-        setTimeout(() => sync(), 100);
         return mockResponse(null, 204);
       }
     }
 
-    // 5. Incomes CRUD
+    // 5. Incomes CRUD (operation queue is sole authoritative sync path)
     if (cleanUrl.endsWith('/api/incomes')) {
       if (method === 'GET') {
         const res = await localDb.getLocalIncomes(queryParams);
@@ -188,7 +182,6 @@ const customOfflineAdapter = async (config) => {
       if (method === 'POST') {
         const payload = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
         const created = await localDb.saveLocalIncome(payload, false);
-        setTimeout(() => sync(), 100);
         return mockResponse(created, 201);
       }
     }
@@ -204,12 +197,10 @@ const customOfflineAdapter = async (config) => {
       if (method === 'PUT') {
         const payload = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
         const updated = await localDb.saveLocalIncome({ ...payload, id }, false);
-        setTimeout(() => sync(), 100);
         return mockResponse(updated);
       }
       if (method === 'DELETE') {
         await localDb.deleteLocalIncome(id, false);
-        setTimeout(() => sync(), 100);
         return mockResponse(null, 204);
       }
     }
@@ -307,11 +298,10 @@ const customOfflineAdapter = async (config) => {
       return mockResponse({ success: true });
     }
 
-    // 10. Transfers
+    // 10. Transfers (operation queue is sole authoritative sync path)
     if (cleanUrl.endsWith('/api/transfers') && method === 'POST') {
       const payload = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
       const created = await localDb.saveLocalTransfer(payload, false);
-      setTimeout(() => sync(), 100);
       return mockResponse(created, 201);
     }
 
@@ -635,5 +625,87 @@ export async function logOutUser(sessionExpired = false) {
     }
   }
 }
+
+/**
+ * Auth-specific request helper handling Render free-tier cold starts (up to ~3 minutes).
+ * Keeps global API timeout at 15s while giving login/recovery bounded retries + backoff.
+ * Never retries invalid credentials (400/401/403). Supports AbortSignal cancellation.
+ */
+export const authRequestWithColdStartRetry = async (url, data, options = {}) => {
+  const {
+    maxAttempts = 25,
+    maxTotalWaitMs = 195000,
+    attemptTimeoutMs = 45000,
+    signal,
+    onStatus,
+  } = options;
+
+  const deadline = Date.now() + maxTotalWaitMs;
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      const abortErr = new Error('Login cancelled.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (attempt > 1 && remainingMs <= 0) {
+      break;
+    }
+
+    const reqTimeout = Math.max(1000, Math.min(attemptTimeoutMs, remainingMs > 0 ? remainingMs : attemptTimeoutMs));
+    if (attempt === 1) {
+      onStatus?.('Connecting to server...');
+    } else {
+      const elapsedSec = Math.round((maxTotalWaitMs - remainingMs) / 1000);
+      onStatus?.(`Server is waking up (${elapsedSec}s elapsed). Please wait...`);
+    }
+
+    try {
+      return await api.post(url, data, {
+        timeout: reqTimeout,
+        signal,
+      });
+    } catch (err) {
+      lastError = err;
+      if (signal?.aborted || err.name === 'CanceledError' || err.code === 'ERR_CANCELED') {
+        const abortErr = new Error('Login cancelled.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+
+      const status = err.response?.status;
+      // Never retry client/credential errors
+      if (status && status >= 400 && status < 500) {
+        throw err;
+      }
+
+      const msLeft = deadline - Date.now();
+      if (attempt < maxAttempts && msLeft > 500) {
+        const delayMs = Math.min(8000, attempt * 2000, msLeft - 200);
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, delayMs);
+          const onAbort = () => {
+            clearTimeout(timer);
+            const abortErr = new Error('Login cancelled.');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          };
+          if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
+        });
+      } else {
+        break;
+      }
+    }
+  }
+
+  throw lastError;
+};
 
 export default api;
