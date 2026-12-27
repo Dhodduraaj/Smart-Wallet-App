@@ -68,6 +68,12 @@ export default function SyncStatusIndicator({ compact = false, isSyncing = false
   };
 
   const handleResolve = async (opId, action) => {
+    if (action === 'dismiss') {
+      const ok = typeof window === 'undefined' || window.confirm(
+        'Dismiss this unsynchronized operation? Your existing cloud and local records will remain unchanged, and this action will be logged separately.'
+      );
+      if (!ok) return;
+    }
     resolveReviewOperation(opId, action);
     const updated = getSyncStatus();
     setSyncInfo(updated);
@@ -207,8 +213,10 @@ export default function SyncStatusIndicator({ compact = false, isSyncing = false
           </Typography>
           <Stack spacing={1.5} divider={<Divider flexItem />}>
             {reviewItems.map((op) => {
-              const amt = op.payload?.amount ?? op.payload?.currentBalance ?? op.payload?.incomingMoney ?? op.payload?.outgoingMoney;
+              const localAmt = op.payload?.amount ?? op.payload?.currentBalance ?? op.payload?.incomingMoney ?? op.payload?.outgoingMoney;
+              const cloudAmt = op.cloudValue?.amount ?? op.cloudValue?.currentBalance ?? op.cloudValue?.incomingMoney ?? op.cloudValue?.outgoingMoney;
               const desc = op.payload?.description || op.payload?.details || op.payload?.accountName || op.payload?.name || op.entityId;
+              const cloudDesc = op.cloudValue?.description || op.cloudValue?.details || op.cloudValue?.accountName || op.cloudValue?.name;
               const dateStr = op.payload?.date || op.createdAt || '';
               return (
                 <Box key={op.id}>
@@ -216,8 +224,17 @@ export default function SyncStatusIndicator({ compact = false, isSyncing = false
                     {op.entityType} • {op.operationType}
                   </Typography>
                   <Typography variant="body2">
-                    {desc}{amt !== undefined ? ` — ₹${amt}` : ''}
+                    <strong>Local:</strong> {desc}{localAmt !== undefined ? ` — ₹${localAmt}` : ''}
                   </Typography>
+                  {op.cloudValue ? (
+                    <Typography variant="body2" color="info.main">
+                      <strong>Cloud:</strong> {cloudDesc || desc}{cloudAmt !== undefined ? ` — ₹${cloudAmt}` : ''}
+                    </Typography>
+                  ) : (
+                    <Typography variant="caption" color="text.secondary" display="block">
+                      <strong>Cloud:</strong> Not found on server
+                    </Typography>
+                  )}
                   {dateStr && (
                     <Typography variant="caption" color="text.secondary" display="block">
                       {new Date(dateStr).toLocaleString()}

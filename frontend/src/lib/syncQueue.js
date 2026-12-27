@@ -140,9 +140,24 @@ function computeStatus(queue) {
   };
 }
 
+const DISMISSED_LOG_KEY = 'smart_wallet_dismissed_sync_ops';
+
+const round2Eq = (a, b) => {
+  const r = (v) => {
+    const n = Number(v || 0);
+    if (!Number.isFinite(n)) return NaN;
+    return (n < 0 ? -1 : 1) * Math.round((Math.abs(n) + Number.EPSILON) * 100);
+  };
+  return r(a) === r(b);
+};
+
+const normStr = (v) => String(v ?? '').trim();
+
 /**
  * Safely reconcile quarantined NEEDS_REVIEW operations against authoritative cloud state.
- * Never silently discards legitimate unsynchronized financial edits or manual balance corrections.
+ * - Entity ID existence alone is NOT sufficient: compares key financial fields, account refs, and text.
+ * - DELETE requires an explicit cloud tombstone (never treats missing cloud records as proof of deletion).
+ * - Legacy ACCOUNT UPDATE is only auto-resolved when already matching cloud state (never blindly discarded).
  */
 export function reconcileReviewOperations(cloudPayload) {
   if (!cloudPayload || typeof cloudPayload !== 'object') {
@@ -155,24 +170,31 @@ export function reconcileReviewOperations(cloudPayload) {
     return { reconciledCount: 0, remainingCount: 0 };
   }
 
-  const idSet = (arr) => new Set(
-    (Array.isArray(arr) ? arr : []).map(item => normId(item?.id)).filter(Boolean)
-  );
+  const recordMap = (arr) => {
+    const m = new Map();
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        const key = normId(item?.id);
+        if (key) m.set(key, item);
+      }
+    }
+    return m;
+  };
   const tombSet = new Set([
     ...(Array.isArray(cloudPayload.tombstones) ? cloudPayload.tombstones.map(t => normId(t?.id)) : []),
     ...(Array.isArray(cloudPayload.deletedIds) ? cloudPayload.deletedIds.map(id => normId(id)) : []),
   ].filter(Boolean));
 
-  const entitySets = {
-    ACCOUNT: idSet(cloudPayload.accounts),
-    EXPENSE: idSet(cloudPayload.expenses),
-    INCOME: idSet(cloudPayload.incomes),
-    TRANSFER: idSet(cloudPayload.transfers),
-    PERSON: idSet(cloudPayload.people),
-    PEOPLE: idSet(cloudPayload.people),
-    PEOPLE_LEDGER: idSet(cloudPayload.peopleLedger),
-    PERSON_LEDGER: idSet(cloudPayload.peopleLedger),
-    REMINDER: idSet(cloudPayload.reminders),
+  const entityMaps = {
+    ACCOUNT: recordMap(cloudPayload.accounts),
+    EXPENSE: recordMap(cloudPayload.expenses),
+    INCOME: recordMap(cloudPayload.incomes),
+    TRANSFER: recordMap(cloudPayload.transfers),
+    PERSON: recordMap(cloudPayload.people),
+    PEOPLE: recordMap(cloudPayload.people),
+    PEOPLE_LEDGER: recordMap(cloudPayload.peopleLedger),
+    PERSON_LEDGER: recordMap(cloudPayload.peopleLedger),
+    REMINDER: recordMap(cloudPayload.reminders),
   };
 
   let reconciledCount = 0;
@@ -187,39 +209,80 @@ export function reconcileReviewOperations(cloudPayload) {
     const type = String(op.entityType || '').trim().toUpperCase();
     const opType = String(op.operationType || '').trim().toUpperCase();
     const eId = normId(op.entityId);
-    const cloudIds = entitySets[type];
-    const isLegacy = !(op.schemaVersion >= 2);
+    const p = op.payload || {};
+    const cloudRec = entityMaps[type]?.get(eId) || null;
 
-    // Rule B: Obsolete automatic legacy ACCOUNT UPDATE balance snapshot (not manual correction)
-    if (isLegacy && type === 'ACCOUNT' && opType === 'UPDATE' && op.payload?.manualBalanceAdjustment !== true) {
-      reconciledCount++;
-      continue;
-    }
-
-    // Rule D: DELETE already reflected by cloud tombstone or absent from authoritative relational table
+    // Rule D: DELETE requires explicit user-scoped tombstone (missing array item is NOT sufficient)
     if (opType === 'DELETE') {
-      if (tombSet.has(eId) || (cloudIds && !cloudIds.has(eId))) {
+      if (tombSet.has(eId)) {
         reconciledCount++;
         continue;
       }
-    }
-
-    // Rule A & E: CREATE / UPDATE / TRANSFER already present in authoritative cloud database
-    if ((opType === 'CREATE' || opType === 'UPDATE') && cloudIds && cloudIds.has(eId)) {
-      reconciledCount++;
+      kept.push({
+        ...op,
+        cloudValue: cloudRec,
+        reviewReason: cloudRec
+          ? 'Deletion not yet confirmed on cloud — record still exists.'
+          : 'No cloud tombstone found to confirm this deletion.',
+      });
       continue;
     }
 
-    // Rule F: Truly ambiguous or unresolved — keep in NEEDS_REVIEW with clear reason
-    if (!op.reviewReason) {
-      op.reviewReason = op.lastError || `Legacy ${type} ${opType} could not be confirmed on server.`;
+    // CREATE / UPDATE / TRANSFER require matching authoritative cloud record AND matching fields
+    if (cloudRec && (opType === 'CREATE' || opType === 'UPDATE')) {
+      let matches = false;
+      let reason = 'Local and cloud values differ.';
+
+      if (type === 'EXPENSE' || type === 'INCOME') {
+        const sameAmt = p.amount === undefined || round2Eq(p.amount, cloudRec.amount);
+        const sameAcc = !p.accountId || !cloudRec.accountId || normId(p.accountId) === normId(cloudRec.accountId);
+        matches = sameAmt && sameAcc;
+        if (!matches) reason = !sameAmt
+          ? `Amount differs (local ₹${p.amount}, cloud ₹${cloudRec.amount}).`
+          : 'Account differs between local and cloud.';
+      } else if (type === 'TRANSFER') {
+        const sameAmt = round2Eq(p.amount, cloudRec.amount);
+        const sameFrom = normId(p.fromAccountId) === normId(cloudRec.fromAccountId);
+        const sameTo = normId(p.toAccountId) === normId(cloudRec.toAccountId);
+        matches = sameAmt && sameFrom && sameTo;
+        if (!matches) reason = 'Transfer amount or accounts differ between local and cloud.';
+      } else if (type === 'ACCOUNT') {
+        const sameBal = p.currentBalance === undefined || round2Eq(p.currentBalance, cloudRec.currentBalance);
+        const sameName = p.accountName === undefined || normStr(p.accountName) === normStr(cloudRec.accountName);
+        matches = sameBal && sameName;
+        if (!matches) reason = `Account differs (local ₹${p.currentBalance ?? '—'}, cloud ₹${cloudRec.currentBalance ?? '—'}).`;
+      } else if (type === 'PERSON' || type === 'PEOPLE') {
+        const sameName = p.name === undefined || normStr(p.name) === normStr(cloudRec.name);
+        const sameNote = p.note === undefined || normStr(p.note) === normStr(cloudRec.note);
+        matches = sameName && sameNote;
+        if (!matches) reason = 'Person name or note differs between local and cloud.';
+      } else if (type === 'PEOPLE_LEDGER' || type === 'PERSON_LEDGER') {
+        const sameInc = p.incomingMoney === undefined || round2Eq(p.incomingMoney, cloudRec.incomingMoney);
+        const sameOut = p.outgoingMoney === undefined || round2Eq(p.outgoingMoney, cloudRec.outgoingMoney);
+        const sameDetails = p.details === undefined || normStr(p.details) === normStr(cloudRec.details);
+        matches = sameInc && sameOut && sameDetails;
+        if (!matches) reason = 'Ledger amount or details differ between local and cloud.';
+      } else if (type === 'REMINDER') {
+        matches = true;
+      }
+
+      if (matches) {
+        reconciledCount++;
+        continue;
+      }
+      kept.push({ ...op, cloudValue: cloudRec, reviewReason: reason });
+      continue;
     }
-    kept.push(op);
+
+    // No matching cloud record — preserve for explicit user review
+    kept.push({
+      ...op,
+      cloudValue: null,
+      reviewReason: op.lastError || `Legacy ${type} ${opType} could not be confirmed on cloud.`,
+    });
   }
 
-  if (reconciledCount > 0) {
-    saveStoredQueue(kept);
-  }
+  saveStoredQueue(kept);
   dispatchStatusChange();
 
   return {
@@ -230,6 +293,7 @@ export function reconcileReviewOperations(cloudPayload) {
 
 /**
  * Resolve a single NEEDS_REVIEW operation chosen by the user ('retry' or 'dismiss').
+ * Dismissed items are logged separately so they are clearly distinguished from synced items.
  */
 export function resolveReviewOperation(opId, action) {
   const queue = getStoredQueue();
@@ -247,9 +311,23 @@ export function resolveReviewOperation(opId, action) {
           retryCount: 0,
           lastError: null,
           reviewReason: null,
+          cloudValue: null,
         });
+      } else if (action === 'dismiss') {
+        try {
+          const raw = localStorage.getItem(DISMISSED_LOG_KEY);
+          const log = raw ? JSON.parse(raw) : [];
+          log.push({
+            id: op.id,
+            entityType: op.entityType,
+            entityId: op.entityId,
+            operationType: op.operationType,
+            resolution: 'DISMISSED_BY_USER',
+            dismissedAt: new Date().toISOString(),
+          });
+          localStorage.setItem(DISMISSED_LOG_KEY, JSON.stringify(log.slice(-100)));
+        } catch {}
       }
-      // If action === 'dismiss', omit this op without altering local/cloud financial balances
     } else {
       next.push(op);
     }
