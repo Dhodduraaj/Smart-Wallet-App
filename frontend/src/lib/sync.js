@@ -1,5 +1,5 @@
 import { getStoredData, saveStoredData, mergeCloudDataIntoLocal } from './db.js';
-import { getStoredQueue, processQueue, getSyncStatus, recoverInterruptedOperations } from './syncQueue.js';
+import { getStoredQueue, processQueue, getSyncStatus, recoverInterruptedOperations, reconcileReviewOperations } from './syncQueue.js';
 import axios from 'axios';
 import { refreshAccessToken } from './api.js';
 
@@ -245,11 +245,14 @@ export async function manualUnifiedSync() {
       }
     }
 
-    // Step 2: Pull latest authoritative cloud state
+    // Step 2: Pull latest authoritative cloud state & auto-reconcile legacy NEEDS_REVIEW ops
     let mergeResult = { updatedCount: 0, deletedCount: 0 };
+    let reconciledCount = 0;
     const pullRes = await apiNetwork.get('/api/sync/pull');
     if (pullRes.status === 200 && pullRes.data?.payload) {
       mergeResult = mergeCloudDataIntoLocal(pullRes.data.payload);
+      const rec = reconcileReviewOperations(pullRes.data.payload);
+      reconciledCount = rec.reconciledCount || 0;
     }
 
     // Step 3: Save JSON backup snapshot (non-financial modules; backend preserves relational balances)
@@ -265,6 +268,7 @@ export async function manualUnifiedSync() {
     if (totalUploaded > 0) parts.push(`${totalUploaded} uploaded`);
     if (mergeResult.updatedCount > 0) parts.push(`${mergeResult.updatedCount} updated`);
     if (mergeResult.deletedCount > 0) parts.push(`${mergeResult.deletedCount} removed`);
+    if (reconciledCount > 0) parts.push(`${reconciledCount} resolved`);
     if (finalStatus.failedCount > 0) parts.push(`${finalStatus.failedCount} failed`);
     if (finalStatus.reviewCount > 0) parts.push(`${finalStatus.reviewCount} need review`);
 
@@ -274,6 +278,7 @@ export async function manualUnifiedSync() {
       uploadedCount: totalUploaded,
       updatedCount: mergeResult.updatedCount,
       deletedCount: mergeResult.deletedCount,
+      reconciledCount,
       failedCount: finalStatus.failedCount,
       reviewCount: finalStatus.reviewCount,
       message: parts.length > 0

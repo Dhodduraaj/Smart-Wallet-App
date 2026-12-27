@@ -627,44 +627,119 @@ export async function logOutUser(sessionExpired = false) {
 }
 
 /**
- * Auth-specific request helper handling Render free-tier cold starts (up to ~3 minutes).
- * Keeps global API timeout at 15s while giving login/recovery bounded retries + backoff.
- * Never retries invalid credentials (400/401/403). Supports AbortSignal cancellation.
+ * Auth-specific request helper handling Render free-tier cold starts with a strict 180-second overall deadline.
+ * Uses a dedicated Axios client (bypassing customOfflineAdapter and the global 15s timeout):
+ *   Phase 1: Lightweight GET /api/health readiness polling until the backend wakes up.
+ *   Phase 2: Send the actual POST auth request once ready, retrying transient 5xx/network errors within budget.
+ * Never retries client/credential errors (400–499). Fully cancellable via AbortSignal.
  */
 export const authRequestWithColdStartRetry = async (url, data, options = {}) => {
   const {
-    maxAttempts = 25,
-    maxTotalWaitMs = 195000,
+    maxTotalWaitMs = 180000,
+    probeTimeoutMs = 10000,
     attemptTimeoutMs = 45000,
     signal,
     onStatus,
   } = options;
 
-  const deadline = Date.now() + maxTotalWaitMs;
-  let lastError;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  const baseURL = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_API_URL) || 'http://localhost:8081';
+  const authClient = axios.create({
+    baseURL,
+    headers: { 'Content-Type': 'application/json' },
+  });
+
+  const throwIfAborted = () => {
     if (signal?.aborted) {
       const abortErr = new Error('Login cancelled.');
       abortErr.name = 'AbortError';
       throw abortErr;
     }
+  };
 
-    const remainingMs = deadline - Date.now();
-    if (attempt > 1 && remainingMs <= 0) {
-      break;
+  const abortableSleep = (ms) => new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const abortErr = new Error('Login cancelled.');
+      abortErr.name = 'AbortError';
+      return reject(abortErr);
     }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const abortErr = new Error('Login cancelled.');
+      abortErr.name = 'AbortError';
+      reject(abortErr);
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
 
-    const reqTimeout = Math.max(1000, Math.min(attemptTimeoutMs, remainingMs > 0 ? remainingMs : attemptTimeoutMs));
-    if (attempt === 1) {
+  const startTime = Date.now();
+  const deadline = startTime + maxTotalWaitMs;
+
+  // Phase 1: Wait for backend readiness via lightweight /api/health probe
+  let probeAttempt = 0;
+  let serverReady = false;
+  while (Date.now() < deadline) {
+    throwIfAborted();
+    probeAttempt++;
+    const remainingMs = deadline - Date.now();
+    const elapsedSec = Math.round((Date.now() - startTime) / 1000);
+    if (probeAttempt === 1) {
       onStatus?.('Connecting to server...');
     } else {
-      const elapsedSec = Math.round((maxTotalWaitMs - remainingMs) / 1000);
-      onStatus?.(`Server is waking up (${elapsedSec}s elapsed). Please wait...`);
+      onStatus?.(`Starting server, please wait... (${elapsedSec}s)`);
     }
 
     try {
-      return await api.post(url, data, {
-        timeout: reqTimeout,
+      const healthRes = await authClient.get('/api/health', {
+        timeout: Math.max(1000, Math.min(probeTimeoutMs, remainingMs)),
+        signal,
+      });
+      if (healthRes.status >= 200 && healthRes.status < 300) {
+        serverReady = true;
+        break;
+      }
+    } catch (err) {
+      if (signal?.aborted || err.name === 'CanceledError' || err.code === 'ERR_CANCELED') {
+        throwIfAborted();
+        const abortErr = new Error('Login cancelled.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      // If /api/health itself returns 404 (older backend without health route), proceed straight to auth
+      if (err.response?.status === 404) {
+        serverReady = true;
+        break;
+      }
+    }
+
+    const msLeft = deadline - Date.now();
+    if (msLeft <= 500) break;
+    await abortableSleep(Math.min(4000, 1500 + probeAttempt * 500, msLeft - 200));
+  }
+
+  if (!serverReady && Date.now() >= deadline) {
+    const timeoutErr = new Error('Server did not respond within 180 seconds. Please check your connection and try again.');
+    timeoutErr.code = 'ECONNABORTED';
+    throw timeoutErr;
+  }
+
+  // Phase 2: Perform authentication request with remaining overall deadline budget
+  let authAttempt = 0;
+  let lastError;
+  while (Date.now() < deadline || authAttempt === 0) {
+    throwIfAborted();
+    authAttempt++;
+    const remainingMs = Math.max(1000, deadline - Date.now());
+    onStatus?.(authAttempt === 1 ? 'Signing you in...' : `Completing sign-in... (${Math.round((Date.now() - startTime) / 1000)}s)`);
+
+    try {
+      return await authClient.post(url, data, {
+        timeout: Math.min(attemptTimeoutMs, remainingMs),
         signal,
       });
     } catch (err) {
@@ -676,36 +751,20 @@ export const authRequestWithColdStartRetry = async (url, data, options = {}) => 
       }
 
       const status = err.response?.status;
-      // Never retry client/credential errors
+      // Never retry invalid credentials or client errors (400–499)
       if (status && status >= 400 && status < 500) {
         throw err;
       }
 
       const msLeft = deadline - Date.now();
-      if (attempt < maxAttempts && msLeft > 500) {
-        const delayMs = Math.min(8000, attempt * 2000, msLeft - 200);
-        await new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            if (signal) signal.removeEventListener('abort', onAbort);
-            resolve();
-          }, delayMs);
-          const onAbort = () => {
-            clearTimeout(timer);
-            const abortErr = new Error('Login cancelled.');
-            abortErr.name = 'AbortError';
-            reject(abortErr);
-          };
-          if (signal) {
-            signal.addEventListener('abort', onAbort, { once: true });
-          }
-        });
-      } else {
+      if (msLeft <= 500) {
         break;
       }
+      await abortableSleep(Math.min(5000, authAttempt * 1500, msLeft - 200));
     }
   }
 
-  throw lastError;
+  throw lastError || new Error('Server did not respond within 180 seconds. Please try again.');
 };
 
 export default api;

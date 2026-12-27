@@ -1,18 +1,31 @@
 import React, { useState, useEffect } from 'react';
-import { Box, Chip, Tooltip, CircularProgress, IconButton } from '@mui/material';
+import {
+  Box,
+  Chip,
+  Tooltip,
+  CircularProgress,
+  Dialog,
+  DialogTitle,
+  DialogContent,
+  DialogActions,
+  Button,
+  Typography,
+  Stack,
+  Divider,
+} from '@mui/material';
 import {
   CloudDoneOutlined,
-  CloudSyncOutlined,
   CloudQueueOutlined,
   CloudOffOutlined,
   SyncProblemOutlined,
 } from '@mui/icons-material';
-import { getSyncStatus } from '../lib/syncQueue';
+import { getSyncStatus, resolveReviewOperation } from '../lib/syncQueue';
 import { manualUnifiedSync } from '../lib/sync';
 
 export default function SyncStatusIndicator({ compact = false, isSyncing = false, isUploading = false, isDownloading = false, onTriggerSync = null }) {
   const [syncInfo, setSyncInfo] = useState(getSyncStatus());
   const [isManualSyncing, setIsManualSyncing] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
 
   useEffect(() => {
     const handleStatusChange = (e) => {
@@ -26,8 +39,23 @@ export default function SyncStatusIndicator({ compact = false, isSyncing = false
   }, []);
 
   const handleManualSync = async (e) => {
-    e.stopPropagation();
+    e?.stopPropagation?.();
     if (syncInfo.status === 'SYNCING' || isSyncing || isManualSyncing || isUploading || isDownloading) return;
+    if (syncInfo.reviewCount > 0 && !reviewOpen) {
+      // First attempt automatic reconciliation with authoritative cloud records
+      setIsManualSyncing(true);
+      try {
+        await manualUnifiedSync();
+      } finally {
+        setIsManualSyncing(false);
+      }
+      const after = getSyncStatus();
+      setSyncInfo(after);
+      if (after.reviewCount > 0) {
+        setReviewOpen(true);
+      }
+      return;
+    }
     if (onTriggerSync) {
       return onTriggerSync(e);
     }
@@ -36,6 +64,24 @@ export default function SyncStatusIndicator({ compact = false, isSyncing = false
       await manualUnifiedSync();
     } finally {
       setIsManualSyncing(false);
+    }
+  };
+
+  const handleResolve = async (opId, action) => {
+    resolveReviewOperation(opId, action);
+    const updated = getSyncStatus();
+    setSyncInfo(updated);
+    if (action === 'retry') {
+      setIsManualSyncing(true);
+      try {
+        await manualUnifiedSync();
+      } finally {
+        setIsManualSyncing(false);
+      }
+      setSyncInfo(getSyncStatus());
+    }
+    if (getSyncStatus().reviewCount === 0) {
+      setReviewOpen(false);
     }
   };
 
@@ -58,7 +104,7 @@ export default function SyncStatusIndicator({ compact = false, isSyncing = false
         clickable: false,
       };
     }
-    const isSyncing = syncInfo.status === 'SYNCING' || isManualSyncing;
+    const activeSync = syncInfo.status === 'SYNCING' || isManualSyncing;
     if (!syncInfo.isOnline || syncInfo.status === 'OFFLINE') {
       return {
         label: 'Offline',
@@ -68,7 +114,7 @@ export default function SyncStatusIndicator({ compact = false, isSyncing = false
         clickable: false,
       };
     }
-    if (isSyncing) {
+    if (activeSync) {
       return {
         label: 'Syncing...',
         color: 'info',
@@ -82,7 +128,7 @@ export default function SyncStatusIndicator({ compact = false, isSyncing = false
         label: `Review (${syncInfo.reviewCount})`,
         color: 'warning',
         icon: <SyncProblemOutlined sx={{ fontSize: 16 }} />,
-        tooltip: `${syncInfo.reviewCount} legacy interrupted operation(s) quarantined to prevent double-application.`,
+        tooltip: `${syncInfo.reviewCount} operation(s) need reconciliation. Click to reconcile or review.`,
         clickable: true,
       };
     }
@@ -117,37 +163,86 @@ export default function SyncStatusIndicator({ compact = false, isSyncing = false
   };
 
   const config = getStatusConfig();
+  const reviewItems = syncInfo.reviewItems || [];
 
   return (
-    <Tooltip title={config.tooltip} arrow>
-      <Box sx={{ display: 'inline-flex', alignItems: 'center' }}>
-        <Chip
-          size="small"
-          icon={config.icon}
-          label={compact ? (syncInfo.pendingCount > 0 ? `${syncInfo.pendingCount}` : undefined) : config.label}
-          color={config.color}
-          variant="outlined"
-          onClick={config.clickable ? handleManualSync : undefined}
-          sx={{
-            height: 28,
-            fontSize: '0.72rem',
-            fontWeight: 600,
-            cursor: config.clickable ? 'pointer' : 'default',
-            borderRadius: '8px',
-            px: compact ? 0.3 : 0.6,
-            '& .MuiChip-icon': {
-              ml: compact ? '4px' : '4px',
-              mr: compact ? '4px' : '3px',
-            },
-            transition: 'all 0.2s ease',
-            '&:hover': config.clickable ? {
-              opacity: 0.9,
-              transform: 'translateY(-1px)',
-            } : {},
-          }}
-        />
-      </Box>
-    </Tooltip>
+    <>
+      <Tooltip title={config.tooltip} arrow>
+        <Box sx={{ display: 'inline-flex', alignItems: 'center' }}>
+          <Chip
+            size="small"
+            icon={config.icon}
+            label={compact ? (syncInfo.pendingCount > 0 ? `${syncInfo.pendingCount}` : undefined) : config.label}
+            color={config.color}
+            variant="outlined"
+            onClick={config.clickable ? handleManualSync : undefined}
+            sx={{
+              height: 28,
+              fontSize: '0.72rem',
+              fontWeight: 600,
+              cursor: config.clickable ? 'pointer' : 'default',
+              borderRadius: '8px',
+              px: compact ? 0.3 : 0.6,
+              '& .MuiChip-icon': {
+                ml: compact ? '4px' : '4px',
+                mr: compact ? '4px' : '3px',
+              },
+              transition: 'all 0.2s ease',
+              '&:hover': config.clickable ? {
+                opacity: 0.9,
+                transform: 'translateY(-1px)',
+              } : {},
+            }}
+          />
+        </Box>
+      </Tooltip>
+
+      <Dialog open={reviewOpen} onClose={() => setReviewOpen(false)} maxWidth="sm" fullWidth>
+        <DialogTitle sx={{ fontWeight: 700 }}>
+          Sync Review ({reviewItems.length})
+        </DialogTitle>
+        <DialogContent dividers>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+            These legacy operations could not be confirmed automatically. Retry to sync idempotently or dismiss if already present in your records.
+          </Typography>
+          <Stack spacing={1.5} divider={<Divider flexItem />}>
+            {reviewItems.map((op) => {
+              const amt = op.payload?.amount ?? op.payload?.currentBalance ?? op.payload?.incomingMoney ?? op.payload?.outgoingMoney;
+              const desc = op.payload?.description || op.payload?.details || op.payload?.accountName || op.payload?.name || op.entityId;
+              const dateStr = op.payload?.date || op.createdAt || '';
+              return (
+                <Box key={op.id}>
+                  <Typography variant="subtitle2" fontWeight={700}>
+                    {op.entityType} • {op.operationType}
+                  </Typography>
+                  <Typography variant="body2">
+                    {desc}{amt !== undefined ? ` — ₹${amt}` : ''}
+                  </Typography>
+                  {dateStr && (
+                    <Typography variant="caption" color="text.secondary" display="block">
+                      {new Date(dateStr).toLocaleString()}
+                    </Typography>
+                  )}
+                  <Typography variant="caption" color="warning.main" display="block" sx={{ mt: 0.3 }}>
+                    {op.reviewReason || op.lastError || 'Needs confirmation'}
+                  </Typography>
+                  <Stack direction="row" spacing={1} sx={{ mt: 1 }}>
+                    <Button size="small" variant="contained" onClick={() => handleResolve(op.id, 'retry')}>
+                      Retry Sync
+                    </Button>
+                    <Button size="small" variant="outlined" color="inherit" onClick={() => handleResolve(op.id, 'dismiss')}>
+                      Dismiss
+                    </Button>
+                  </Stack>
+                </Box>
+              );
+            })}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setReviewOpen(false)}>Close</Button>
+        </DialogActions>
+      </Dialog>
+    </>
   );
 }
-

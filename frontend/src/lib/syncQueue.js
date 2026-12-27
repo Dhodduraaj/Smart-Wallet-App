@@ -133,10 +133,133 @@ function computeStatus(queue) {
     queuedCount: pendingCount,
     failedCount,
     reviewCount,
+    reviewItems: queue.filter(q => q && q.status === 'NEEDS_REVIEW'),
     lastSyncTimestamp,
     lastSyncError,
     isOnline,
   };
+}
+
+/**
+ * Safely reconcile quarantined NEEDS_REVIEW operations against authoritative cloud state.
+ * Never silently discards legitimate unsynchronized financial edits or manual balance corrections.
+ */
+export function reconcileReviewOperations(cloudPayload) {
+  if (!cloudPayload || typeof cloudPayload !== 'object') {
+    return { reconciledCount: 0, remainingCount: getStoredQueue().filter(q => q?.status === 'NEEDS_REVIEW').length };
+  }
+
+  const queue = getStoredQueue();
+  const reviewOps = queue.filter(q => q && q.status === 'NEEDS_REVIEW');
+  if (reviewOps.length === 0) {
+    return { reconciledCount: 0, remainingCount: 0 };
+  }
+
+  const idSet = (arr) => new Set(
+    (Array.isArray(arr) ? arr : []).map(item => normId(item?.id)).filter(Boolean)
+  );
+  const tombSet = new Set([
+    ...(Array.isArray(cloudPayload.tombstones) ? cloudPayload.tombstones.map(t => normId(t?.id)) : []),
+    ...(Array.isArray(cloudPayload.deletedIds) ? cloudPayload.deletedIds.map(id => normId(id)) : []),
+  ].filter(Boolean));
+
+  const entitySets = {
+    ACCOUNT: idSet(cloudPayload.accounts),
+    EXPENSE: idSet(cloudPayload.expenses),
+    INCOME: idSet(cloudPayload.incomes),
+    TRANSFER: idSet(cloudPayload.transfers),
+    PERSON: idSet(cloudPayload.people),
+    PEOPLE: idSet(cloudPayload.people),
+    PEOPLE_LEDGER: idSet(cloudPayload.peopleLedger),
+    PERSON_LEDGER: idSet(cloudPayload.peopleLedger),
+    REMINDER: idSet(cloudPayload.reminders),
+  };
+
+  let reconciledCount = 0;
+  const kept = [];
+
+  for (const op of queue) {
+    if (!op || op.status !== 'NEEDS_REVIEW') {
+      kept.push(op);
+      continue;
+    }
+
+    const type = String(op.entityType || '').trim().toUpperCase();
+    const opType = String(op.operationType || '').trim().toUpperCase();
+    const eId = normId(op.entityId);
+    const cloudIds = entitySets[type];
+    const isLegacy = !(op.schemaVersion >= 2);
+
+    // Rule B: Obsolete automatic legacy ACCOUNT UPDATE balance snapshot (not manual correction)
+    if (isLegacy && type === 'ACCOUNT' && opType === 'UPDATE' && op.payload?.manualBalanceAdjustment !== true) {
+      reconciledCount++;
+      continue;
+    }
+
+    // Rule D: DELETE already reflected by cloud tombstone or absent from authoritative relational table
+    if (opType === 'DELETE') {
+      if (tombSet.has(eId) || (cloudIds && !cloudIds.has(eId))) {
+        reconciledCount++;
+        continue;
+      }
+    }
+
+    // Rule A & E: CREATE / UPDATE / TRANSFER already present in authoritative cloud database
+    if ((opType === 'CREATE' || opType === 'UPDATE') && cloudIds && cloudIds.has(eId)) {
+      reconciledCount++;
+      continue;
+    }
+
+    // Rule F: Truly ambiguous or unresolved — keep in NEEDS_REVIEW with clear reason
+    if (!op.reviewReason) {
+      op.reviewReason = op.lastError || `Legacy ${type} ${opType} could not be confirmed on server.`;
+    }
+    kept.push(op);
+  }
+
+  if (reconciledCount > 0) {
+    saveStoredQueue(kept);
+  }
+  dispatchStatusChange();
+
+  return {
+    reconciledCount,
+    remainingCount: kept.filter(q => q && q.status === 'NEEDS_REVIEW').length,
+  };
+}
+
+/**
+ * Resolve a single NEEDS_REVIEW operation chosen by the user ('retry' or 'dismiss').
+ */
+export function resolveReviewOperation(opId, action) {
+  const queue = getStoredQueue();
+  let changed = false;
+  const next = [];
+
+  for (const op of queue) {
+    if (op && op.id === opId && op.status === 'NEEDS_REVIEW') {
+      changed = true;
+      if (action === 'retry') {
+        next.push({
+          ...op,
+          schemaVersion: 2,
+          status: 'PENDING',
+          retryCount: 0,
+          lastError: null,
+          reviewReason: null,
+        });
+      }
+      // If action === 'dismiss', omit this op without altering local/cloud financial balances
+    } else {
+      next.push(op);
+    }
+  }
+
+  if (changed) {
+    saveStoredQueue(next);
+    dispatchStatusChange();
+  }
+  return changed;
 }
 
 function dispatchStatusChange() {
