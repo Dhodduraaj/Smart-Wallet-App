@@ -1262,9 +1262,9 @@ export async function getLocalPeople(search = '') {
   const peopleWithBalances = people.map(p => {
     const pIdLower = String(p.id).trim().toLowerCase();
     const entries = ledgerEntries.filter(e => String(e.personId).trim().toLowerCase() === pIdLower);
-    const totalIncoming = entries.reduce((sum, e) => sum + parseFloat(e.incomingMoney || 0), 0);
-    const totalOutgoing = entries.reduce((sum, e) => sum + parseFloat(e.outgoingMoney || 0), 0);
-    const balance = totalIncoming - totalOutgoing; // Incoming increases balance, Outgoing decreases balance
+    const totalIncoming = roundMoney(entries.reduce((sum, e) => roundMoney(sum + roundMoney(e.incomingMoney || 0)), 0));
+    const totalOutgoing = roundMoney(entries.reduce((sum, e) => roundMoney(sum + roundMoney(e.outgoingMoney || 0)), 0));
+    const balance = roundMoney(totalIncoming - totalOutgoing); // Incoming increases balance, Outgoing decreases balance
 
     // Sort entries to find latest activity
     const sorted = sortTransactions(entries.map(e => ({ ...e, transactionDateTime: e.date || e.createdAt })));
@@ -1304,9 +1304,9 @@ export async function getLocalPerson(id) {
     e.deleted !== true &&
     !tombstones.has(String(e.id).trim().toLowerCase())
   );
-  const totalIncoming = ledgerEntries.reduce((sum, e) => sum + parseFloat(e.incomingMoney || 0), 0);
-  const totalOutgoing = ledgerEntries.reduce((sum, e) => sum + parseFloat(e.outgoingMoney || 0), 0);
-  const balance = totalIncoming - totalOutgoing;
+  const totalIncoming = roundMoney(ledgerEntries.reduce((sum, e) => roundMoney(sum + roundMoney(e.incomingMoney || 0)), 0));
+  const totalOutgoing = roundMoney(ledgerEntries.reduce((sum, e) => roundMoney(sum + roundMoney(e.outgoingMoney || 0)), 0));
+  const balance = roundMoney(totalIncoming - totalOutgoing);
 
   return {
     ...person,
@@ -1484,11 +1484,13 @@ export async function getLocalPersonLedger(personId) {
 
   let runningTotal = 0;
   const entriesWithRunningTotal = chronoEntries.map(e => {
-    const inc = parseFloat(e.incomingMoney || 0);
-    const out = parseFloat(e.outgoingMoney || 0);
-    runningTotal += (inc - out);
+    const inc = roundMoney(e.incomingMoney || 0);
+    const out = roundMoney(e.outgoingMoney || 0);
+    runningTotal = roundMoney(runningTotal + roundMoney(inc - out));
     return {
       ...e,
+      incomingMoney: inc,
+      outgoingMoney: out,
       total: runningTotal,
       transactionDateTime: e.date || e.createdAt
     };
@@ -1510,8 +1512,8 @@ export async function saveLocalPersonLedgerEntry(entryData, isSynced = false) {
     throw new Error('personId is required for ledger entry');
   }
 
-  const incomingMoney = parseFloat(entryData.incomingMoney || 0);
-  const outgoingMoney = parseFloat(entryData.outgoingMoney || 0);
+  const incomingMoney = roundMoney(entryData.incomingMoney || 0);
+  const outgoingMoney = roundMoney(entryData.outgoingMoney || 0);
 
   if (isNaN(incomingMoney) || incomingMoney < 0) {
     throw new Error('Incoming money must be a valid non-negative amount');
@@ -2106,10 +2108,19 @@ export function mergeCloudDataIntoLocal(cloudPayload) {
       const localIdx = localPeople.findIndex(p => String(p.id).trim().toLowerCase() === cloudId);
       if (localIdx !== -1) {
         if (!pendingPersonIds.has(cloudId)) {
-          const localUpdated = new Date(localPeople[localIdx].updatedAt || localPeople[localIdx].createdAt || 0).getTime();
+          const prev = localPeople[localIdx];
+          const localUpdated = new Date(prev.updatedAt || prev.createdAt || 0).getTime();
           const cloudUpdated = new Date(rawCloudP.updatedAt || rawCloudP.createdAt || 0).getTime();
-          if (cloudUpdated >= localUpdated) {
-            localPeople[localIdx] = { ...localPeople[localIdx], ...rawCloudP };
+          const localVer = Number(prev.version || 0);
+          const cloudVer = Number(rawCloudP.version || 0);
+          const changed = (
+            (prev.name || '') !== (rawCloudP.name || '') ||
+            (prev.note || '') !== (rawCloudP.note || '') ||
+            cloudVer > localVer
+          );
+          if (cloudVer > localVer || cloudUpdated > localUpdated || (cloudUpdated === localUpdated && changed)) {
+            if (changed) updatedCount++;
+            localPeople[localIdx] = { ...prev, ...rawCloudP };
           }
         }
       } else {
@@ -2147,10 +2158,21 @@ export function mergeCloudDataIntoLocal(cloudPayload) {
       const localIdx = localLedger.findIndex(l => String(l.id).trim().toLowerCase() === cloudId);
       if (localIdx !== -1) {
         if (!pendingLedgerIds.has(cloudId)) {
-          const localUpdated = new Date(localLedger[localIdx].updatedAt || localLedger[localIdx].createdAt || 0).getTime();
+          const prev = localLedger[localIdx];
+          const localUpdated = new Date(prev.updatedAt || prev.createdAt || 0).getTime();
           const cloudUpdated = new Date(rawCloudL.updatedAt || rawCloudL.createdAt || 0).getTime();
-          if (cloudUpdated >= localUpdated) {
-            localLedger[localIdx] = { ...localLedger[localIdx], ...rawCloudL };
+          const localVer = Number(prev.version || 0);
+          const cloudVer = Number(rawCloudL.version || 0);
+          const changed = (
+            roundMoney(prev.incomingMoney || 0) !== roundMoney(rawCloudL.incomingMoney || 0) ||
+            roundMoney(prev.outgoingMoney || 0) !== roundMoney(rawCloudL.outgoingMoney || 0) ||
+            (prev.details || '') !== (rawCloudL.details || '') ||
+            String(prev.date || '') !== String(rawCloudL.date || '') ||
+            cloudVer > localVer
+          );
+          if (cloudVer > localVer || cloudUpdated > localUpdated || (cloudUpdated === localUpdated && changed)) {
+            if (changed) updatedCount++;
+            localLedger[localIdx] = { ...prev, ...rawCloudL };
           }
         }
       } else {

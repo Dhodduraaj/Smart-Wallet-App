@@ -56,6 +56,8 @@ public class AccountRecoveryService {
     private boolean hasTombstonesTable = false;
     private boolean hasProcessedOpsTable = false;
     private boolean hasTransfersTable = false;
+    private boolean hasPeopleTable = false;
+    private boolean hasPeopleLedgerTable = false;
 
     @PostConstruct
     public void init() {
@@ -72,9 +74,11 @@ public class AccountRecoveryService {
                     hasTombstonesTable = checkTable(meta, "sync_tombstones");
                     hasProcessedOpsTable = checkTable(meta, "processed_sync_operations");
                     hasTransfersTable = checkTable(meta, "transfers");
+                    hasPeopleTable = checkTable(meta, "people");
+                    hasPeopleLedgerTable = checkTable(meta, "people_ledger");
 
-                    log.info("AccountRecoveryService initialized: isPostgres={}, hasAccounts={}, hasExpenses={}, hasIncomes={}, hasTombstones={}, hasProcessedOps={}, hasTransfers={}",
-                            isPostgres, hasAccountsTable, hasExpensesTable, hasIncomesTable, hasTombstonesTable, hasProcessedOpsTable, hasTransfersTable);
+                    log.info("AccountRecoveryService initialized: isPostgres={}, hasAccounts={}, hasExpenses={}, hasIncomes={}, hasTombstones={}, hasProcessedOps={}, hasTransfers={}, hasPeople={}, hasPeopleLedger={}",
+                            isPostgres, hasAccountsTable, hasExpensesTable, hasIncomesTable, hasTombstonesTable, hasProcessedOpsTable, hasTransfersTable, hasPeopleTable, hasPeopleLedgerTable);
 
                     if (isPostgres && hasAccountsTable) {
                         try {
@@ -104,6 +108,32 @@ public class AccountRecoveryService {
             }
         } catch (Exception ignored) {}
         return false;
+    }
+
+    private boolean personBelongsToUser(UUID personId, UUID userId) {
+        if (!hasPeopleTable || personId == null || userId == null) return false;
+        try {
+            Integer count = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM people WHERE id = ? AND user_id = ? AND deleted = FALSE",
+                    Integer.class, personId, userId
+            );
+            return count != null && count > 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean isEntityTombstoned(String entityId, UUID userId) {
+        if (!hasTombstonesTable || entityId == null || userId == null) return false;
+        try {
+            Integer count = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM sync_tombstones WHERE LOWER(id) = LOWER(?) AND user_id = ?",
+                    Integer.class, entityId.trim(), userId
+            );
+            return count != null && count > 0;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private void recordTombstone(String entityId, String entityType, UUID userId) {
@@ -801,10 +831,132 @@ public class AccountRecoveryService {
                 } else if ("PERSON".equals(entityType) || "PEOPLE".equals(entityType)) {
                     if ("DELETE".equals(opType)) {
                         recordTombstone(entityId.toString(), "PERSON", userId);
+                        if (hasPeopleTable) {
+                            if (hasPeopleLedgerTable) {
+                                List<String> childIds = jdbcTemplate.queryForList(
+                                        "SELECT id::text FROM people_ledger WHERE person_id = ? AND user_id = ?",
+                                        String.class, entityId, userId
+                                );
+                                for (String cid : childIds) {
+                                    recordTombstone(cid, "PEOPLE_LEDGER", userId);
+                                }
+                                jdbcTemplate.update("DELETE FROM people_ledger WHERE person_id = ? AND user_id = ?", entityId, userId);
+                            }
+                            jdbcTemplate.update("DELETE FROM people WHERE id = ? AND user_id = ?", entityId, userId);
+                        }
+                    } else if ("CREATE".equals(opType) || "UPDATE".equals(opType)) {
+                        if (isEntityTombstoned(entityId.toString(), userId)) {
+                            log.info("Skipping {} {} for tombstoned person {} user {}", entityType, opType, entityId, userId);
+                            resultStatus = "SKIPPED_TOMBSTONED";
+                        } else if (hasPeopleTable) {
+                            String name = getString(payload.get("name"), null);
+                            String note = payload.containsKey("note") ? String.valueOf(payload.get("note") == null ? "" : payload.get("note")) : null;
+                            Timestamp createdAt = parseTimestamp(payload.get("createdAt"));
+                            Timestamp updatedAt = parseTimestamp(payload.get("updatedAt"));
+                            Integer existsAny = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM people WHERE id = ?", Integer.class, entityId);
+                            if (existsAny != null && existsAny > 0) {
+                                if (!personBelongsToUser(entityId, userId)) {
+                                    log.warn("Rejected cross-user PERSON {} for {} by user {}", opType, entityId, userId);
+                                    rejectedIds.add(opId);
+                                    continue;
+                                }
+                                Long expectedVer = parseLongOrNull(payload.containsKey("expectedVersion") ? payload.get("expectedVersion") : payload.get("version"));
+                                int rowsUpdated;
+                                if (expectedVer != null && expectedVer > 0) {
+                                    rowsUpdated = jdbcTemplate.update(
+                                            "UPDATE people SET name = COALESCE(?, name), note = COALESCE(?, note), version = version + 1, deleted = FALSE, updated_at = ? " +
+                                            "WHERE id = ? AND user_id = ? AND version = ?",
+                                            name, note, updatedAt, entityId, userId, expectedVer
+                                    );
+                                    if (rowsUpdated == 0) {
+                                        log.warn("Version conflict on PERSON {} for {} (expectedVersion={})", opType, entityId, expectedVer);
+                                        rejectedIds.add(opId);
+                                        continue;
+                                    }
+                                } else {
+                                    rowsUpdated = jdbcTemplate.update(
+                                            "UPDATE people SET name = COALESCE(?, name), note = COALESCE(?, note), version = version + 1, deleted = FALSE, updated_at = ? " +
+                                            "WHERE id = ? AND user_id = ? AND updated_at <= ?",
+                                            name, note, updatedAt, entityId, userId, updatedAt
+                                    );
+                                    if (rowsUpdated == 0) {
+                                        log.info("Skipped stale PERSON {} for {} (older updatedAt={})", opType, entityId, updatedAt);
+                                        resultStatus = "SKIPPED_STALE";
+                                    }
+                                }
+                            } else {
+                                jdbcTemplate.update(
+                                        "INSERT INTO people (id, user_id, name, note, version, deleted, created_at, updated_at) " +
+                                        "VALUES (?, ?, ?, ?, 1, FALSE, ?, ?)",
+                                        entityId, userId, name != null ? name : "Unnamed", note != null ? note : "", createdAt, updatedAt
+                                );
+                            }
+                        }
                     }
                 } else if ("PEOPLE_LEDGER".equals(entityType) || "PERSON_LEDGER".equals(entityType)) {
                     if ("DELETE".equals(opType)) {
                         recordTombstone(entityId.toString(), "PEOPLE_LEDGER", userId);
+                        if (hasPeopleLedgerTable) {
+                            jdbcTemplate.update("DELETE FROM people_ledger WHERE id = ? AND user_id = ?", entityId, userId);
+                        }
+                    } else if ("CREATE".equals(opType) || "UPDATE".equals(opType)) {
+                        if (isEntityTombstoned(entityId.toString(), userId)) {
+                            log.info("Skipping {} {} for tombstoned ledger entry {} user {}", entityType, opType, entityId, userId);
+                            resultStatus = "SKIPPED_TOMBSTONED";
+                        } else if (hasPeopleLedgerTable) {
+                            UUID personId = parseUUID(payload.get("personId"));
+                            if (personId == null || isEntityTombstoned(personId.toString(), userId) || !personBelongsToUser(personId, userId)) {
+                                log.warn("Rejected PEOPLE_LEDGER {} for entry {} with invalid/unowned/tombstoned person {} by user {}", opType, entityId, personId, userId);
+                                rejectedIds.add(opId);
+                                continue;
+                            }
+                            BigDecimal inc = getMoney(payload.get("incomingMoney"), BigDecimal.ZERO).max(BigDecimal.ZERO);
+                            BigDecimal out = getMoney(payload.get("outgoingMoney"), BigDecimal.ZERO).max(BigDecimal.ZERO);
+                            String details = payload.get("details") != null ? String.valueOf(payload.get("details")).trim() : "";
+                            Timestamp entryDate = parseTimestamp(payload.get("date") != null ? payload.get("date") : payload.get("createdAt"));
+                            Date selectedDate = payload.get("selectedDate") != null ? parseSqlDate(payload.get("selectedDate"), null, null) : null;
+                            Timestamp createdAt = parseTimestamp(payload.get("createdAt"));
+                            Timestamp updatedAt = parseTimestamp(payload.get("updatedAt"));
+                            Integer existsAny = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM people_ledger WHERE id = ?", Integer.class, entityId);
+                            if (existsAny != null && existsAny > 0) {
+                                Integer ownedCount = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM people_ledger WHERE id = ? AND user_id = ?", Integer.class, entityId, userId);
+                                if (ownedCount == null || ownedCount == 0) {
+                                    log.warn("Rejected cross-user PEOPLE_LEDGER {} for {} by user {}", opType, entityId, userId);
+                                    rejectedIds.add(opId);
+                                    continue;
+                                }
+                                Long expectedVer = parseLongOrNull(payload.containsKey("expectedVersion") ? payload.get("expectedVersion") : payload.get("version"));
+                                int rowsUpdated;
+                                if (expectedVer != null && expectedVer > 0) {
+                                    rowsUpdated = jdbcTemplate.update(
+                                            "UPDATE people_ledger SET person_id = ?, entry_date = ?, selected_date = ?, details = ?, incoming_money = ?, outgoing_money = ?, version = version + 1, deleted = FALSE, updated_at = ? " +
+                                            "WHERE id = ? AND user_id = ? AND version = ?",
+                                            personId, entryDate, selectedDate, details, inc, out, updatedAt, entityId, userId, expectedVer
+                                    );
+                                    if (rowsUpdated == 0) {
+                                        log.warn("Version conflict on PEOPLE_LEDGER {} for {} (expectedVersion={})", opType, entityId, expectedVer);
+                                        rejectedIds.add(opId);
+                                        continue;
+                                    }
+                                } else {
+                                    rowsUpdated = jdbcTemplate.update(
+                                            "UPDATE people_ledger SET person_id = ?, entry_date = ?, selected_date = ?, details = ?, incoming_money = ?, outgoing_money = ?, version = version + 1, deleted = FALSE, updated_at = ? " +
+                                            "WHERE id = ? AND user_id = ? AND updated_at <= ?",
+                                            personId, entryDate, selectedDate, details, inc, out, updatedAt, entityId, userId, updatedAt
+                                    );
+                                    if (rowsUpdated == 0) {
+                                        log.info("Skipped stale PEOPLE_LEDGER {} for {} (older updatedAt={})", opType, entityId, updatedAt);
+                                        resultStatus = "SKIPPED_STALE";
+                                    }
+                                }
+                            } else {
+                                jdbcTemplate.update(
+                                        "INSERT INTO people_ledger (id, user_id, person_id, entry_date, selected_date, details, incoming_money, outgoing_money, version, deleted, created_at, updated_at) " +
+                                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, FALSE, ?, ?)",
+                                        entityId, userId, personId, entryDate, selectedDate, details, inc, out, createdAt, updatedAt
+                                );
+                            }
+                        }
                     }
                 }
 
@@ -1301,6 +1453,52 @@ public class AccountRecoveryService {
                     payload.put("transfers", trList);
                 }
             }
+
+            if (hasPeopleTable) {
+                List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                        "SELECT id, name, note, version, created_at, updated_at " +
+                        "FROM people WHERE user_id = ? AND deleted = FALSE ORDER BY name ASC, id ASC",
+                        userId
+                );
+                List<Map<String, Object>> pList = new ArrayList<>();
+                for (Map<String, Object> row : rows) {
+                    Map<String, Object> p = new HashMap<>();
+                    p.put("id", String.valueOf(row.get("id")));
+                    p.put("name", row.get("name"));
+                    p.put("note", row.get("note") != null ? row.get("note") : "");
+                    p.put("version", row.get("version"));
+                    p.put("createdAt", formatIsoTimestamp(row.get("created_at")));
+                    p.put("updatedAt", formatIsoTimestamp(row.get("updated_at")));
+                    p.put("deleted", false);
+                    pList.add(p);
+                }
+                payload.put("people", pList);
+            }
+
+            if (hasPeopleLedgerTable) {
+                List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                        "SELECT id, person_id, entry_date, selected_date, details, incoming_money, outgoing_money, version, created_at, updated_at " +
+                        "FROM people_ledger WHERE user_id = ? AND deleted = FALSE ORDER BY entry_date DESC, id ASC",
+                        userId
+                );
+                List<Map<String, Object>> lList = new ArrayList<>();
+                for (Map<String, Object> row : rows) {
+                    Map<String, Object> l = new HashMap<>();
+                    l.put("id", String.valueOf(row.get("id")));
+                    l.put("personId", String.valueOf(row.get("person_id")));
+                    l.put("date", formatIsoTimestamp(row.get("entry_date")));
+                    l.put("selectedDate", row.get("selected_date") != null ? row.get("selected_date").toString() : null);
+                    l.put("details", row.get("details") != null ? row.get("details") : "");
+                    l.put("incomingMoney", row.get("incoming_money"));
+                    l.put("outgoingMoney", row.get("outgoing_money"));
+                    l.put("version", row.get("version"));
+                    l.put("createdAt", formatIsoTimestamp(row.get("created_at")));
+                    l.put("updatedAt", formatIsoTimestamp(row.get("updated_at")));
+                    l.put("deleted", false);
+                    lList.add(l);
+                }
+                payload.put("peopleLedger", lList);
+            }
         } catch (Exception e) {
             log.warn("Could not enrich with relational data: {}", e.getMessage());
         }
@@ -1312,6 +1510,18 @@ public class AccountRecoveryService {
             return (List<Map<String, Object>>) val;
         }
         return Collections.emptyList();
+    }
+
+    private Long parseLongOrNull(Object val) {
+        if (val == null) return null;
+        try {
+            if (val instanceof Number) return ((Number) val).longValue();
+            String s = String.valueOf(val).trim();
+            if (s.isEmpty()) return null;
+            return Long.parseLong(s);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private UUID parseUUID(Object val) {
