@@ -722,7 +722,7 @@ export const authRequestWithColdStartRetry = async (url, data, options = {}) => 
     await abortableSleep(Math.min(4000, 1500 + probeAttempt * 500, msLeft - 200));
   }
 
-  if (!serverReady && Date.now() >= deadline) {
+  if (!serverReady) {
     const timeoutErr = new Error('Server did not respond within 180 seconds. Please check your connection and try again.');
     timeoutErr.code = 'ECONNABORTED';
     throw timeoutErr;

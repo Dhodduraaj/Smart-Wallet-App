@@ -153,6 +153,25 @@ const round2Eq = (a, b) => {
 
 const normStr = (v) => String(v ?? '').trim();
 
+const sameDateOrTs = (a, b) => {
+  if (a === undefined || a === null || a === '' || b === undefined || b === null || b === '') {
+    return true;
+  }
+  const sa = String(a).trim();
+  const sb = String(b).trim();
+  if (sa === sb) return true;
+  // Compare date-only prefix if either is YYYY-MM-DD
+  if (/^\d{4}-\d{2}-\d{2}$/.test(sa) || /^\d{4}-\d{2}-\d{2}$/.test(sb)) {
+    return sa.slice(0, 10) === sb.slice(0, 10);
+  }
+  const ta = Date.parse(sa);
+  const tb = Date.parse(sb);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb)) {
+    return Math.abs(ta - tb) < 1000;
+  }
+  return sa === sb;
+};
+
 /**
  * Safely reconcile quarantined NEEDS_REVIEW operations against authoritative cloud state.
  * - Entity ID existence alone is NOT sufficient: compares key financial fields, account refs, and text.
@@ -236,16 +255,26 @@ export function reconcileReviewOperations(cloudPayload) {
       if (type === 'EXPENSE' || type === 'INCOME') {
         const sameAmt = p.amount === undefined || round2Eq(p.amount, cloudRec.amount);
         const sameAcc = !p.accountId || !cloudRec.accountId || normId(p.accountId) === normId(cloudRec.accountId);
-        matches = sameAmt && sameAcc;
-        if (!matches) reason = !sameAmt
-          ? `Amount differs (local ₹${p.amount}, cloud ₹${cloudRec.amount}).`
-          : 'Account differs between local and cloud.';
+        const sameDesc = p.description === undefined || normStr(p.description) === normStr(cloudRec.description);
+        const sameCat = type !== 'EXPENSE' || p.category === undefined || normStr(p.category) === normStr(cloudRec.category);
+        const localDate = p.date ?? p.expenseDate ?? p.incomeDate ?? p.transactionDateTime;
+        const cloudDate = cloudRec.date ?? cloudRec.expenseDate ?? cloudRec.incomeDate ?? cloudRec.transactionDateTime;
+        const sameDate = sameDateOrTs(localDate, cloudDate);
+        matches = sameAmt && sameAcc && sameDesc && sameCat && sameDate;
+        if (!matches) {
+          if (!sameAmt) reason = `Amount differs (local ₹${p.amount}, cloud ₹${cloudRec.amount}).`;
+          else if (!sameAcc) reason = 'Account differs between local and cloud.';
+          else if (!sameDesc) reason = `Description differs (local "${p.description}", cloud "${cloudRec.description ?? ''}").`;
+          else if (!sameCat) reason = `Category differs (local "${p.category}", cloud "${cloudRec.category ?? ''}").`;
+          else reason = 'Date/time differs between local and cloud.';
+        }
       } else if (type === 'TRANSFER') {
         const sameAmt = round2Eq(p.amount, cloudRec.amount);
         const sameFrom = normId(p.fromAccountId) === normId(cloudRec.fromAccountId);
         const sameTo = normId(p.toAccountId) === normId(cloudRec.toAccountId);
-        matches = sameAmt && sameFrom && sameTo;
-        if (!matches) reason = 'Transfer amount or accounts differ between local and cloud.';
+        const sameDate = sameDateOrTs(p.date, cloudRec.date);
+        matches = sameAmt && sameFrom && sameTo && sameDate;
+        if (!matches) reason = 'Transfer amount, accounts, or date differ between local and cloud.';
       } else if (type === 'ACCOUNT') {
         const sameBal = p.currentBalance === undefined || round2Eq(p.currentBalance, cloudRec.currentBalance);
         const sameName = p.accountName === undefined || normStr(p.accountName) === normStr(cloudRec.accountName);
@@ -259,9 +288,11 @@ export function reconcileReviewOperations(cloudPayload) {
       } else if (type === 'PEOPLE_LEDGER' || type === 'PERSON_LEDGER') {
         const sameInc = p.incomingMoney === undefined || round2Eq(p.incomingMoney, cloudRec.incomingMoney);
         const sameOut = p.outgoingMoney === undefined || round2Eq(p.outgoingMoney, cloudRec.outgoingMoney);
+        const samePerson = !p.personId || !cloudRec.personId || normId(p.personId) === normId(cloudRec.personId);
         const sameDetails = p.details === undefined || normStr(p.details) === normStr(cloudRec.details);
-        matches = sameInc && sameOut && sameDetails;
-        if (!matches) reason = 'Ledger amount or details differ between local and cloud.';
+        const sameDate = sameDateOrTs(p.date ?? p.entryDate, cloudRec.date ?? cloudRec.entryDate);
+        matches = sameInc && sameOut && samePerson && sameDetails && sameDate;
+        if (!matches) reason = 'Ledger amount, person, details, or date differ between local and cloud.';
       } else if (type === 'REMINDER') {
         matches = true;
       }
